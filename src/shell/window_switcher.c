@@ -802,7 +802,12 @@ static void switcher_restore_preview(struct woodland_window_switcher *sw)
         if (dummy && dummy->parent == woodland_view_root_node(view)->parent) {
             wlr_scene_node_place_above(woodland_view_root_node(view), dummy);
         }
+        /* 预览期间淡出已结束：交还时按当前最小化状态对账，而不是预览开始时的快照 */
+        if (woodland_view_is_minimized(view) && !view->anim.hide_pending) {
+            was_enabled = false;
+        }
         wlr_scene_node_set_enabled(woodland_view_root_node(view), was_enabled);
+        woodland_view_sync_suspended(view);
     }
     if (dummy) {
         wlr_scene_node_destroy(dummy);
@@ -839,6 +844,7 @@ static void switcher_apply_preview(struct woodland_window_switcher *sw, struct w
     wlr_scene_node_raise_to_top(woodland_view_root_node(view));
     /* 最小化窗口也临时置可见以展示预览（不改 view->minimized 语义） */
     wlr_scene_node_set_enabled(woodland_view_root_node(view), true);
+    woodland_view_sync_suspended(view);
 }
 
 static void switcher_update_preview(struct woodland_window_switcher *sw)

@@ -47,44 +47,49 @@ static bool region_equal(const struct woodland_xwl_region *a, const struct woodl
            a->scale == b->scale;
 }
 
+static double region_scale(const struct woodland_xwl_region *r)
+{
+    return r->scale > 0.0 ? r->scale : 1.0;
+}
+
 int woodland_xwl_to_x(const struct woodland_xwl_region *r, int layout_x)
 {
-    return r->x.x + scaled(layout_x - r->layout.x, r->scale);
+    return r->x.x + scaled(layout_x - r->layout.x, region_scale(r));
 }
 
 int woodland_xwl_to_y(const struct woodland_xwl_region *r, int layout_y)
 {
-    return r->x.y + scaled(layout_y - r->layout.y, r->scale);
+    return r->x.y + scaled(layout_y - r->layout.y, region_scale(r));
 }
 
 int woodland_xwl_to_layout_x(const struct woodland_xwl_region *r, int x)
 {
-    return r->layout.x + scaled(x - r->x.x, 1.0 / r->scale);
+    return r->layout.x + scaled(x - r->x.x, 1.0 / region_scale(r));
 }
 
 int woodland_xwl_to_layout_y(const struct woodland_xwl_region *r, int y)
 {
-    return r->layout.y + scaled(y - r->x.y, 1.0 / r->scale);
+    return r->layout.y + scaled(y - r->x.y, 1.0 / region_scale(r));
 }
 
 int woodland_xwl_to_x_width(const struct woodland_xwl_region *r, int width)
 {
-    return width == r->layout.width ? r->x.width : scaled(width, r->scale);
+    return width == r->layout.width ? r->x.width : scaled(width, region_scale(r));
 }
 
 int woodland_xwl_to_x_height(const struct woodland_xwl_region *r, int height)
 {
-    return height == r->layout.height ? r->x.height : scaled(height, r->scale);
+    return height == r->layout.height ? r->x.height : scaled(height, region_scale(r));
 }
 
 int woodland_xwl_to_layout_width(const struct woodland_xwl_region *r, int width)
 {
-    return width == r->x.width ? r->layout.width : scaled(width, 1.0 / r->scale);
+    return width == r->x.width ? r->layout.width : scaled(width, 1.0 / region_scale(r));
 }
 
 int woodland_xwl_to_layout_height(const struct woodland_xwl_region *r, int height)
 {
-    return height == r->x.height ? r->layout.height : scaled(height, 1.0 / r->scale);
+    return height == r->x.height ? r->layout.height : scaled(height, 1.0 / region_scale(r));
 }
 
 bool woodland_xwl_map_update(struct woodland_xwl_map *map, struct wlr_output_layout *layout)
@@ -199,7 +204,9 @@ struct wlr_box woodland_xwl_map_x_box(const struct woodland_xwl_map *map,
 bool woodland_xwl_view_region(struct woodland_view *view, struct woodland_xwl_region *out)
 {
     if (!view || !view->server || view->type != WOODLAND_VIEW_XWAYLAND ||
-        !view->server->xwl_map.enabled || !view->scene_tree) {
+        !(view->server->xwl_outputs || view->server->xwl_map.enabled ||
+          view->server->xwl_map.count > 0) ||
+        !view->scene_tree) {
         return false;
     }
     struct woodland_server *server = view->server;
@@ -383,4 +390,166 @@ size_t woodland_xsettings_encode(uint32_t serial,
         xs_put_string(&b, "Gtk/CursorThemeName", values->cursor_theme, serial);
     }
     return b.overflow ? 0 : b.len;
+}
+
+static bool xrm_line_is_xft_dpi(const char *line, size_t len)
+{
+    size_t i = 0;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) {
+        i++;
+    }
+    if (len - i < 7 || strncmp(line + i, "Xft.dpi", 7) != 0) {
+        return false;
+    }
+    i += 7;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) {
+        i++;
+    }
+    return i < len && line[i] == ':';
+}
+
+static bool xrm_line_continues(const char *line, size_t len)
+{
+    size_t backslashes = 0;
+    while (backslashes < len && line[len - 1 - backslashes] == '\\') {
+        backslashes++;
+    }
+    return (backslashes % 2) == 1;
+}
+
+static size_t xrm_strip_trailing_nuls(const char *existing, size_t existing_len)
+{
+    while (existing_len > 0 && existing[existing_len - 1] == '\0') {
+        existing_len--;
+    }
+    return existing_len;
+}
+
+static size_t xrm_next_entry(const char *existing, size_t existing_len, size_t start,
+                             size_t *entry_end_out, bool *had_nl_out)
+{
+    size_t cursor = start;
+    for (;;) {
+        const char *nl = memchr(existing + cursor, '\n', existing_len - cursor);
+        size_t line_end = nl ? (size_t)(nl - existing) : existing_len;
+        bool cont = nl && xrm_line_continues(existing + cursor, line_end - cursor);
+        size_t next = nl ? line_end + 1 : existing_len;
+        if (!cont) {
+            *entry_end_out = line_end;
+            *had_nl_out = (nl != NULL);
+            return next;
+        }
+        cursor = next;
+    }
+}
+
+bool woodland_xrm_extract_dpi(const char *existing, size_t existing_len,
+                              char *out, size_t out_cap, size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!existing || existing_len == 0) {
+        return false;
+    }
+    existing_len = xrm_strip_trailing_nuls(existing, existing_len);
+    bool found = false;
+    size_t last_start = 0;
+    size_t last_len = 0;
+    size_t start = 0;
+    while (start < existing_len) {
+        size_t entry_end = 0;
+        bool had_nl = false;
+        size_t next = xrm_next_entry(existing, existing_len, start, &entry_end, &had_nl);
+        size_t entry_len = entry_end - start;
+        if (xrm_line_is_xft_dpi(existing + start, entry_len)) {
+            found = true;
+            last_start = start;
+            last_len = entry_len;
+        }
+        start = next;
+    }
+    if (!found) {
+        return false;
+    }
+    if (out_len) {
+        *out_len = last_len;
+    }
+    if (!out || last_len >= out_cap) {
+        return false;
+    }
+    if (last_len > 0) {
+        memcpy(out, existing + last_start, last_len);
+    }
+    out[last_len] = '\0';
+    return true;
+}
+
+bool woodland_xrm_replace_dpi(const char *existing, size_t existing_len,
+                              const char *replacement, char *out,
+                              size_t out_cap, size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!out || out_cap == 0) {
+        return false;
+    }
+    size_t pos = 0;
+    if (existing && existing_len > 0) {
+        existing_len = xrm_strip_trailing_nuls(existing, existing_len);
+        size_t start = 0;
+        while (start < existing_len) {
+            size_t entry_end = 0;
+            bool had_nl = false;
+            size_t next = xrm_next_entry(existing, existing_len, start, &entry_end, &had_nl);
+            size_t entry_len = entry_end - start;
+            if (!xrm_line_is_xft_dpi(existing + start, entry_len)) {
+                size_t extra_nl =
+                    (!had_nl && xrm_line_continues(existing + start, entry_len)) ? 2 : 1;
+                if (pos + entry_len + extra_nl >= out_cap) {
+                    return false;
+                }
+                if (entry_len > 0) {
+                    memcpy(out + pos, existing + start, entry_len);
+                    pos += entry_len;
+                }
+                for (size_t i = 0; i < extra_nl; i++) {
+                    out[pos++] = '\n';
+                }
+            }
+            start = next;
+        }
+    }
+
+    if (replacement && replacement[0] != '\0') {
+        size_t rlen = strlen(replacement);
+        if (pos + rlen + 1 >= out_cap) {
+            return false;
+        }
+        memcpy(out + pos, replacement, rlen);
+        pos += rlen;
+        out[pos++] = '\n';
+    }
+
+    out[pos] = '\0';
+    if (out_len) {
+        *out_len = pos;
+    }
+    return true;
+}
+
+size_t woodland_xrm_merge_dpi(const char *existing, size_t existing_len,
+                              int dpi, char *out, size_t out_cap)
+{
+    char tail[64];
+    int n = snprintf(tail, sizeof(tail), "Xft.dpi:\t%d", dpi);
+    if (n <= 0 || (size_t)n >= sizeof(tail)) {
+        return 0;
+    }
+    size_t written = 0;
+    if (!woodland_xrm_replace_dpi(existing, existing_len, tail, out, out_cap, &written)) {
+        return 0;
+    }
+    return written;
 }

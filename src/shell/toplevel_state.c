@@ -201,8 +201,225 @@ void woodland_view_set_app_id(struct woodland_view *view, const char *app_id)
     woodland_signal_emit(&view->server->view_changed, view);
 }
 
+void woodland_view_set_pending_icon(struct woodland_view *view, const char *name,
+                                    const struct woodland_icon_buffer_input *buffers,
+                                    size_t buffer_count)
+{
+    if (!view || view->destroying) {
+        return;
+    }
+    woodland_view_icon_set_pending(&view->icon, name, buffers, buffer_count);
+}
+
+void woodland_view_commit_icon(struct woodland_view *view)
+{
+    if (!view || view->destroying) {
+        return;
+    }
+    if (!woodland_view_icon_commit(&view->icon)) {
+        return;
+    }
+    woodland_trace_add("icon", view->id, "name=%s buffers=%zu",
+                       view->icon.name ? view->icon.name : "(null)", view->icon.buffer_count);
+    if (view->ssd) {
+        woodland_ssd_update(view);
+    }
+    if (view->server) {
+        woodland_signal_emit(&view->server->view_changed, view);
+    }
+}
+
+void woodland_view_set_icon(struct woodland_view *view, const char *name,
+                            const struct woodland_icon_buffer_input *buffers,
+                            size_t buffer_count)
+{
+    if (!view || view->destroying) {
+        return;
+    }
+    woodland_view_set_pending_icon(view, name, buffers, buffer_count);
+    woodland_view_commit_icon(view);
+}
+
+static bool view_has_ancestor(const struct woodland_view *view,
+                              const struct woodland_view *candidate)
+{
+    const struct woodland_view *cur = view;
+    for (int i = 0; i < 64 && cur; i++) {
+        if (cur == candidate) {
+            return true;
+        }
+        cur = cur->parent;
+    }
+    return false;
+}
+
+static struct woodland_output *view_sync_output_with_parent(struct woodland_view *view,
+                                                            struct woodland_view *parent,
+                                                            struct woodland_output *parent_wo)
+{
+    if (!view || !parent || !view->mapped || !parent->mapped || !view->scene_tree ||
+        !parent->scene_tree) {
+        return NULL;
+    }
+    if (!parent_wo) {
+        parent_wo = woodland_output_for_view(parent);
+    }
+    if (!parent_wo) {
+        return NULL;
+    }
+    struct woodland_output *view_wo = woodland_output_for_view(view);
+    if (view_wo == parent_wo) {
+        return parent_wo;
+    }
+
+    enum woodland_view_mode mode = woodland_view_mode(view);
+    if (mode != WOODLAND_VIEW_MODE_NORMAL) {
+        if (parent_wo->wlr_output &&
+            woodland_view_transition_ok(
+                woodland_view_set_mode(view, mode, parent_wo->wlr_output))) {
+            struct wlr_box workarea = {0};
+            woodland_output_workarea(parent_wo, &workarea);
+            if (view->presentation.restore_geometry_valid &&
+                workarea.width > 0 && workarea.height > 0) {
+                struct woodland_ssd_margins margins = {0};
+                woodland_ssd_get_margins_for_mode(view, WOODLAND_VIEW_MODE_NORMAL, &margins);
+                struct wlr_box outer = {
+                    .x = workarea.x + 50 - margins.left,
+                    .y = workarea.y + 50 - margins.top,
+                    .width = view->presentation.restore_geometry.width + margins.left +
+                             margins.right,
+                    .height = view->presentation.restore_geometry.height + margins.top +
+                              margins.bottom,
+                };
+                woodland_box_constrain(&outer, &workarea);
+                view->presentation.restore_geometry.x = outer.x + margins.left;
+                view->presentation.restore_geometry.y = outer.y + margins.top;
+            }
+            return parent_wo;
+        }
+        return view_wo;
+    }
+    if (view->snapped_edges != 0) {
+        if (woodland_view_transition_ok(
+                woodland_view_set_snap(view, view->snapped_edges, parent_wo))) {
+            return parent_wo;
+        }
+        return view_wo;
+    }
+    if (woodland_layout_view_is_tiled(view)) {
+        return view_wo;
+    }
+
+    struct wlr_box area = {0};
+    woodland_output_workarea(parent_wo, &area);
+    if (area.width <= 0 || area.height <= 0) {
+        return view_wo;
+    }
+    struct woodland_ssd_margins margins = {0};
+    woodland_ssd_get_margins(view, &margins);
+    struct wlr_box content = {0};
+    woodland_view_content_box(view, &content);
+    struct wlr_box parent_outer = {0};
+    woodland_view_outer_box(parent, &parent_outer);
+    struct wlr_box geometry = {0};
+    woodland_view_center_on(&parent_outer, content.width, content.height, &margins, &area,
+                            &geometry);
+    wlr_scene_node_set_position(&view->scene_tree->node, geometry.x, geometry.y);
+    woodland_view_update_outputs(view);
+    woodland_view_sync_visuals(view);
+    woodland_view_sync_bounds(view);
+    woodland_trace_add("place", view->id, "reparent on parent=%u %dx%d at %d,%d",
+                       parent->id, content.width, content.height, geometry.x, geometry.y);
+    return parent_wo;
+}
+
+struct descendant_entry {
+    struct woodland_view *view;
+    struct woodland_output *wo;
+    size_t parent_idx;
+};
+
+static bool array_contains_view(const struct wl_array *arr, const struct woodland_view *target)
+{
+    const struct descendant_entry *it;
+    wl_array_for_each(it, arr) {
+        if (it->view == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void view_sync_descendants_workspace_and_output(struct woodland_view *root,
+                                                       struct woodland_output *root_wo)
+{
+    if (!root || !root->server || !root->server->views.next) {
+        return;
+    }
+    struct wl_array queue;
+    wl_array_init(&queue);
+    struct descendant_entry *entry = wl_array_add(&queue, sizeof(*entry));
+    if (!entry) {
+        wl_array_release(&queue);
+        return;
+    }
+    *entry = (struct descendant_entry){
+        .view = root,
+        .wo = root_wo,
+        .parent_idx = 0,
+    };
+
+    size_t count = 1;
+    for (size_t idx = 0; idx < count && count < 64; idx++) {
+        struct descendant_entry *items = queue.data;
+        struct woodland_view *cur = items[idx].view;
+        struct woodland_view *it;
+        wl_list_for_each(it, &root->server->views, link) {
+            if (count >= 64) {
+                break;
+            }
+            if (it->parent != cur || !it->mapped || it->destroying ||
+                woodland_view_tag_is_special(it) || array_contains_view(&queue, it)) {
+                continue;
+            }
+            entry = wl_array_add(&queue, sizeof(*entry));
+            if (!entry) {
+                break;
+            }
+            *entry = (struct descendant_entry){
+                .view = it,
+                .wo = NULL,
+                .parent_idx = idx,
+            };
+            count++;
+        }
+    }
+
+    struct descendant_entry *items = queue.data;
+    for (size_t idx = 1; idx < count; idx++) {
+        struct woodland_view *desc = items[idx].view;
+        struct woodland_output *parent_wo = items[items[idx].parent_idx].wo;
+        if (desc->parent && desc->parent->workspace &&
+            desc->workspace != desc->parent->workspace) {
+            woodland_view_move_to_workspace(desc, desc->parent->workspace, false);
+        }
+        items[idx].wo = view_sync_output_with_parent(desc, desc->parent, parent_wo);
+    }
+    wl_array_release(&queue);
+}
+
 void woodland_view_set_parent(struct woodland_view *view, struct woodland_view *parent)
 {
+    if (!view || view->destroying) {
+        return;
+    }
+    if (parent && (parent == view || parent->destroying || view_has_ancestor(parent, view))) {
+        parent = NULL;
+    }
+    if (view->parent == parent) {
+        return;
+    }
+    enum woodland_view_layer old_layer = woodland_view_get_layer(view);
     view->parent = parent;
     /* 同步 foreign-toplevel parent */
     if (view->toplevel_handle) {
@@ -210,7 +427,33 @@ void woodland_view_set_parent(struct woodland_view *view, struct woodland_view *
             (parent && parent->toplevel_handle) ? parent->toplevel_handle : NULL;
         wlr_foreign_toplevel_handle_v1_set_parent(view->toplevel_handle, parent_handle);
     }
-    woodland_signal_emit(&view->server->view_changed, view);
+    woodland_trace_add("parent", view->id, "parent=%u mapped=%d",
+                       parent ? parent->id : 0, view->mapped ? 1 : 0);
+    if (view->mapped) {
+        /* 跨工作区对齐：已映射子窗口挂到父窗口后跟随至父窗口所在工作区（特判 tag 窗口除外） */
+        if (parent && parent->mapped && parent->workspace &&
+            view->workspace != parent->workspace && !woodland_view_tag_is_special(view)) {
+            woodland_view_move_to_workspace(view, parent->workspace, false);
+        }
+        /* parent / parent_app_id 是窗口规则条件，变化后重新求值（内部已触发工作区布局重排） */
+        woodland_view_rules_reeval(view);
+        /* 规则求值确定最终 SSD 边距与浮动状态后，若父窗口在另一输出则同步几何并同步后代分支 */
+        if (parent && parent->mapped && !woodland_view_tag_is_special(view)) {
+            struct woodland_output *dest_wo = view_sync_output_with_parent(view, parent, NULL);
+            view_sync_descendants_workspace_and_output(view, dest_wo);
+        }
+        enum woodland_view_layer new_layer = woodland_view_get_layer(view);
+        /* 挂接时压在父窗口之上；解绑导致有效层回落时同样重栈，避免滞留在置顶层 */
+        if ((parent && parent->mapped) || new_layer != old_layer) {
+            woodland_view_restack(view);
+        }
+    } else {
+        /* 未映射阶段仅更新规则策略快照（first_map 会统一应用） */
+        woodland_view_rules_reeval(view);
+    }
+    if (view->server) {
+        woodland_signal_emit(&view->server->view_changed, view);
+    }
 }
 
 static void xdg_toplevel_set_title(struct wl_listener *listener, void *data)
@@ -232,7 +475,7 @@ static void xdg_toplevel_set_parent(struct wl_listener *listener, void *data)
     struct woodland_view *view = wl_container_of(listener, view, set_parent);
     struct wlr_xdg_toplevel *parent = view->xdg_toplevel->parent;
     struct woodland_view *parent_view = NULL;
-    if (parent && parent->base->data) {
+    if (parent && parent->base && parent->base->data) {
         struct wlr_scene_tree *parent_tree = parent->base->data;
         parent_view = parent_tree->node.data;
     }
@@ -291,6 +534,14 @@ bool woodland_view_wants_foreign_toplevel(const struct woodland_view *view)
      * 直接 return true 吃掉。
      */
     if (view->tag_kind != WOODLAND_VIEW_TAG_NONE) {
+        return false;
+    }
+    /*
+     * 规则 skip_taskbar = true：xdg-shell 没有客户端可设的 skip_taskbar 请求，
+     * 规则的"不进任务栏"只能落在这里。只认 TRUE：FALSE 表示"不干预"而不是
+     * "强制进任务栏"，不能覆盖客户端自己设的 X11 skip_taskbar / window_type。
+     */
+    if (view->policy.skip_taskbar == WOODLAND_TRI_TRUE) {
         return false;
     }
     if (view->type == WOODLAND_VIEW_XDG) {
@@ -496,6 +747,11 @@ void woodland_view_update_outputs(struct woodland_view *view)
                 }
             }
         }
+    }
+    if (view->mapped) {
+        woodland_view_sync_bounds(view);
+        /* 视图移动/缩放/输出归属变化后，popup 容器跟随并重新约束 reactive popup */
+        woodland_view_sync_popups(view);
     }
 
     /* 3. X11 滤波与 SSD 缩放：内部自带有 scale 比对闸门 */

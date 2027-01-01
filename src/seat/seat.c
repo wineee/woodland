@@ -10,6 +10,8 @@
 #include <wlr/types/wlr_input_device.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
+#include <wlr/util/log.h>
 #include "scene.h"
 #include <xkbcommon/xkbcommon.h>
 
@@ -282,6 +284,9 @@ static void keyboard_handle_destroy(struct wl_listener *listener, void *data)
 {
     struct woodland_keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
     struct woodland_server *server = keyboard->server;
+    const char *name = keyboard->wlr_keyboard->base.name ? keyboard->wlr_keyboard->base.name : "(null)";
+    wlr_log(WLR_DEBUG, "[focus-diag] keyboard_destroy wlr_keyboard=%p name=%s",
+            (void *)keyboard->wlr_keyboard, name);
     wl_list_remove(&keyboard->modifiers.link);
     wl_list_remove(&keyboard->key.link);
     wl_list_remove(&keyboard->destroy.link);
@@ -334,6 +339,8 @@ void woodland_seat_new_keyboard(struct woodland_server *server, struct wlr_input
     wlr_seat_set_keyboard(server->seat, wlr_keyboard);
 
     wl_list_insert(&server->keyboards, &keyboard->link);
+    wlr_log(WLR_DEBUG, "[focus-diag] keyboard_new wlr_keyboard=%p name=%s",
+            (void *)wlr_keyboard, wlr_keyboard->base.name ? wlr_keyboard->base.name : "(null)");
 }
 
 static const struct wlr_keyboard_impl debug_keyboard_impl = {
@@ -415,6 +422,63 @@ static void server_new_pointer(struct woodland_server *server, struct wlr_input_
     woodland_input_configure(server, device);
     /* 手势协议按设备挂监听，交给协议层自己管生命周期 */
     woodland_protocol_attach_input(server, device);
+}
+
+struct woodland_virtual_pointer {
+    struct woodland_server *server;
+    struct wlr_input_device *device;
+    struct wl_listener device_destroy;
+    struct wl_listener output_destroy;
+};
+
+static void virtual_pointer_handle_output_destroy(struct wl_listener *listener, void *data)
+{
+    struct woodland_virtual_pointer *vp = wl_container_of(listener, vp, output_destroy);
+    if (vp->server->cursor) {
+        wlr_cursor_map_input_to_output(vp->server->cursor, vp->device, NULL);
+    }
+    wl_list_remove(&vp->output_destroy.link);
+    vp->output_destroy.link.prev = NULL;
+    (void)data;
+}
+
+static void virtual_pointer_handle_device_destroy(struct wl_listener *listener, void *data)
+{
+    struct woodland_virtual_pointer *vp = wl_container_of(listener, vp, device_destroy);
+    wl_list_remove(&vp->device_destroy.link);
+    if (vp->output_destroy.link.prev) {
+        wl_list_remove(&vp->output_destroy.link);
+        vp->output_destroy.link.prev = NULL;
+    }
+    free(vp);
+    (void)data;
+}
+
+static void handle_new_virtual_pointer(struct wl_listener *listener, void *data)
+{
+    struct woodland_server *server = wl_container_of(listener, server, new_virtual_pointer);
+    struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+    struct wlr_virtual_pointer_v1 *pointer = event->new_pointer;
+    struct wlr_input_device *device = &pointer->pointer.base;
+
+    server_new_pointer(server, device);
+    if (event->suggested_output) {
+        struct woodland_virtual_pointer *vp = calloc(1, sizeof(*vp));
+        if (vp) {
+            vp->server = server;
+            vp->device = device;
+            woodland_listener_connect(&vp->device_destroy, &device->events.destroy,
+                                      virtual_pointer_handle_device_destroy,
+                                      "virtual_pointer.device_destroy");
+            woodland_listener_connect(&vp->output_destroy, &event->suggested_output->events.destroy,
+                                      virtual_pointer_handle_output_destroy,
+                                      "virtual_pointer.output_destroy");
+            wlr_cursor_map_input_to_output(server->cursor, device, event->suggested_output);
+        } else {
+            wlr_log(WLR_ERROR, "failed to allocate virtual pointer tracker");
+        }
+    }
+    woodland_seat_update_capabilities(server);
 }
 
 static void server_new_input(struct wl_listener *listener, void *data)
@@ -500,6 +564,14 @@ bool woodland_seat_init(struct woodland_server *server)
     woodland_listener_connect(&server->new_input, &server->backend->events.new_input,
                               server_new_input, "seat.new_input");
 
+    server->virtual_pointer_manager = wlr_virtual_pointer_manager_v1_create(server->display);
+    if (!server->virtual_pointer_manager) {
+        return false;
+    }
+    woodland_listener_connect(&server->new_virtual_pointer,
+                              &server->virtual_pointer_manager->events.new_virtual_pointer,
+                              handle_new_virtual_pointer, "seat.new_virtual_pointer");
+
     woodland_listener_connect(&server->request_cursor, &server->seat->events.request_set_cursor,
                               seat_request_cursor, "seat.request_set_cursor");
 
@@ -531,10 +603,27 @@ void woodland_seat_finish(struct woodland_server *server)
     if (server->seat) {
         /* 拖拽监听器挂在 seat 上（图标树挂在 scene 上），成对摘除 */
         woodland_dnd_finish(server);
-        wl_list_remove(&server->new_input.link);
-        wl_list_remove(&server->request_cursor.link);
-        wl_list_remove(&server->request_set_selection.link);
-        wl_list_remove(&server->pointer_focus_change.link);
+        if (server->new_virtual_pointer.link.prev) {
+            wl_list_remove(&server->new_virtual_pointer.link);
+            server->new_virtual_pointer.link.prev = NULL;
+        }
+        server->virtual_pointer_manager = NULL;
+        if (server->new_input.link.prev) {
+            wl_list_remove(&server->new_input.link);
+            server->new_input.link.prev = NULL;
+        }
+        if (server->request_cursor.link.prev) {
+            wl_list_remove(&server->request_cursor.link);
+            server->request_cursor.link.prev = NULL;
+        }
+        if (server->request_set_selection.link.prev) {
+            wl_list_remove(&server->request_set_selection.link);
+            server->request_set_selection.link.prev = NULL;
+        }
+        if (server->pointer_focus_change.link.prev) {
+            wl_list_remove(&server->pointer_focus_change.link);
+            server->pointer_focus_change.link.prev = NULL;
+        }
         if (server->keyboard_focus_change.link.prev) {
             wl_list_remove(&server->keyboard_focus_change.link);
             server->keyboard_focus_change.link.prev = NULL;

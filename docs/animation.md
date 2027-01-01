@@ -56,9 +56,9 @@
   全部 buffer，`wlr_scene_buffer_set_opacity()`（`:850`）逐 buffer 设值。仓库里
   `view_card.c:746`、`window_switcher.c:632` 已在用同款接口，不需要新依赖。
 - 不需要快照：map 时从 0→1；unmap 时先不销毁场景树，1→0 结束后再走既有清理。
-- 顺带解决一个历史遗留：`[appearance] window_opacity`（`include/woodland_config.h`
-  的 `opacity_set`/`window_opacity`）至今**没有渲染消费方**（`wctl` 标 `recorded_only`）。
-  本设计把它作为窗口的基础 alpha，动画在其上乘算，于是该字段自然有了消费者。
+- 不叠乘 `[appearance] window_opacity`：上游 `treeland` 仅落盘并经 `treeland-appearance-v1`
+  广播给客户端，不在合成器侧强行压低窗口 alpha；若只在动画期间叠乘，客户端重绘后内容会
+  回到 1.0 而 SSD/特效仍停在低透明度。
 
 ### P1：几何补间（最大化/还原/平铺重排/贴边）
 
@@ -76,11 +76,109 @@
 `types/scene/surface.c` 在每次客户端提交时都会 `wlr_scene_buffer_set_dest_size()`，
 客户端收到 configure 后立即提交新 buffer，合成器设的拉伸值第一帧就被覆盖；且 `dest_size`
 只作用于 surface buffer，SSD 边框/标题栏、阴影、圆角描边不会跟着缩放，中途会错位。
-尺寸拉伸移到二期，与关窗快照共用快照能力（动画期显示旧画面快照并拉伸，结束换回真实内容）。
+尺寸拉伸移到二期；**默认路径不需要关窗快照**——直接每帧对实时 surface buffer 调
+`wlr_scene_buffer_set_dest_size()`，客户端提交新 buffer 后自然顶替（见下方二期草案第 2 点）。
+可选的 `wait_for_redraw`（冻结等重绘一次切换）路径例外：它复用的是
+`src/shell/view_fade.c` 关窗快照同一套捕获能力（持有快照，而非实时 buffer），
+只是生命周期不同——这条在下方草案第 4 点单独说明，不要和默认路径混为一谈。
 
 **锚点**：一期位置补间按外框**左上角**对齐（起始偏移 = 旧左上角 − 新左上角）。尺寸跳变时
 任何锚点都只是近似：左上角让最大化的标题栏连贯滑到顶部，代价是还原时小窗口先出现在工作区
 左上角；中心对齐则把别扭挪到最大化一端。二期有了尺寸拉伸后改为中心（或标题栏）锚点。
+
+**参考实现（供二期借鉴，未落地）**：
+
+- **Hyprland**：位置与尺寸是两个独立的 `CAnimatedVariable<Vector2D>`（`pos`、`size`），
+  各自维护 from/goal，每帧按同一条贝塞尔曲线插值（`value = begun + (goal - begun) * step`）。
+  最大化/还原直接把两者的 from/to 设为旧/新几何，角点对齐是插值的自然结果，不单独维护锚点。
+  开关窗的 popin 效果是例外：显式按窗口中心计算缩小矩形
+  （`goal_pos = pos + (size - goal_size) / 2`），这是真正的中心锚定尺寸动画。
+- **Mango**（dwm 式平铺，wlroots）：位置和尺寸用同一个 `wlr_box` 四元组
+  （x/y/width/height）、同一个插值因子逐帧线性过渡，`resize()` 时
+  `animainit_geom`（起点）= 变化前的渲染位置，终点 = 新 `geom`，一次插值四个分量一起算，
+  不区分“先跳尺寸再滑位置”。开窗的 `ANIM_TYPE_ZOOM` 同样按中心显式计算初始矩形，
+  与 Hyprland 的 popin 思路一致。
+- 两者共同点：真正的尺寸拉伸都不是靠“锚点规则”算出来的，而是位置和尺寸各自（或打包）
+  独立插值的副产品；唯独开窗/关窗这种“缩放出现”的场景会额外按中心显式构造起始矩形。
+  对 Woodland 二期的启示：`woodland_view_anim_begin_geometry` 的 from/to 矩形结构可以
+  直接套用，不需要新设计锚点字段——把现在只插值 x/y 扩展为同时插值 w/h 即可；
+  真正的锚点需求只出现在类似开窗弹出的缩放效果上。
+
+**二期设计草案（基于 Umbriel 的生产级实现，第 1/2/3/5 点已落地）**：
+
+Umbriel（`reference/umbriel`）的方案比 Hyprland/Mango 更完整，直接给出可落地的结构。
+实际配置表中保留了 `[animation.geometry]` 作为位置补间，新增 `[animation.geometry_resize]`
+作为尺寸补间（默认继承 `[animation.geometry]`，可独立覆盖）：
+
+1. **位置与尺寸拆成两条独立时间线**：对应它的 `[animation.windows_move]` /
+   `[animation.windows_resize]`。两者可以不同曲线、不同开关，互不依赖——
+   `windows_resize` 关闭时位置仍可补间，尺寸直接跳变（就是我们现在的 P1 状态）；
+   反之也成立。落地时把 `woodland_view_anim_begin_geometry()` 拆成
+   `anim_begin_position()` + `anim_begin_size()` 两个独立的 running/from/to/duration，
+   而不是一个结构体里混着两套语义。
+   **配置 schema 要跟着拆**：当前只有单个事件表 `[animation.geometry]`
+   （`struct woodland_config_animation_event geometry` + 一次
+   `anim_parse_event(doc, "animation.geometry", ...)` 调用，`src/config/config.c:547`），
+   二期要拆成 `[animation.geometry_move]` / `[animation.geometry_resize]` 两个子表，
+   各自独立的 `enabled`/`duration_ms`/`curve`，对应两次 `anim_parse_event` 调用和
+   `struct woodland_config_animation` 里两个独立字段，而不是复用同一个 `geometry` 结构体。
+2. **尺寸补间 = 拉伸"最新一帧内容"，不等客户端重绘**："A layout-sized view is
+   presented at its animated size by stretching its latest committed buffer into
+   the presented box (…croppedSourceBox…). There is no second layer: the
+   client's redraw at its requested size replaces the stretched frame directly."
+   落地上就是每帧用
+   `wlr_scene_buffer_set_dest_size()` 把当前 surface buffer（不管是不是最新尺寸）
+   往动画插值出的目标框里塞，客户端提交新 buffer 后下一帧自然顶替，不需要额外快照层——
+   这与关窗淡出已经做好的快照（`src/shell/view_fade.c`）是两套不同的机制，互不依赖，
+   §9.2 "与关窗快照共用能力"这个前提可以去掉了。
+3. **装饰跟手**：SSD 边框/标题栏/阴影/圆角裁切框要跟着**尺寸时间线**的插值系数走
+   （位置和尺寸拆开后不存在统一的 factor，装饰只认尺寸那条），不能只缩放 surface 内容——
+   这是我们 P1 踩过的坑，二期必须显式处理。落点是 `ssd_layout()`（`src/ssd/ssd.c:697`），
+   它是当前唯一的 SSD 几何入口：标题栏/按钮/图标已经是预渲染好的 `scene_buffer`
+   （`wlr_scene_buffer_set_dest_size()` 固定像素大小，不是每帧用 Cairo/Pango 重新排版文字），
+   所以“跟手”要做的是在动画期间把 `ssd_layout()` 的输入外框换成当前插值值，
+   让这些既有 buffer 节点跟着重新定位/缩放，而不是重新渲染标题文字——
+   成本模型和 Umbriel 直接重画 chrome 不同，不要在实现时才发现文字每帧重排的开销。
+4. **可选的 `wait_for_redraw` 策略**：平铺重排这种多窗口场景，与其让每个窗口
+   各自拉伸、中途互相穿插错位，不如冻结全部相关窗口在起始帧，等全部窗口都已按新尺寸
+   提交后一帧切换到位，跳过过渡态。这个模式**和默认拉伸路径互斥、且需要持有的快照**，
+   不是默认拉伸之外平白多出的开关：
+   - Umbriel 里 `waitForRedraw` 只在对应的 `windows_resize` 动画**本身关闭**时生效
+     （`waitsForClient(enabled)` 本质是 `waitForRedraw && !(animationEnabled && resizeEnabled)`，
+     `src/config/config.h:898`）——它是“尺寸不插值时，怎么避免中间丑陋的裁切/拉伸旧帧”的
+     兜底方案，不能和逐帧拉伸同时打开。放进 `[animation.geometry_resize]` 子表而不是
+     顶层 `[animation.geometry]`。
+   - 冻结用的不是实时 buffer，而是**持有的快照**，与关窗淡出同一类型
+     （`captureHeldSnapshot()` 返回 `CloseSnapshotId`，`src/view/view_animation.cpp:1113`）——
+     这条路径要复用 `view_fade.c` 的 buffer 捕获能力，不是“两者完全独立”。
+   - **必须有超时上限**：Umbriel 用 `kRedrawWaitMs = 150.0`（`src/server/server.h:122`），
+     超时后强制切换，没来得及重绘的窗口继续用旧帧拉伸追上——否则遇到卡顿或无响应的
+     客户端会永久卡在起始帧。
+   - **判断“已重绘”不能要求精确等于请求尺寸**：接受客户端自选尺寸（终端按整字符格调整、
+     resize increment 对齐等），条件是“提交的 buffer 尺寸相对旧值发生了变化”或者
+     “完全等于请求值”，两者满足其一即可（对应 `settleTiledSizeRequest()` 的
+     `exact || changed` 判断，`src/view/view_animation.cpp:698`），而不是严格相等。
+   - **新建窗口要一并延后出现**：冻结期间新开的窗口不能先出现在冻结画面上，
+     需要对应 `deferTiledOpening()`（`src/view/view_animation.cpp:632`）的延后机制。
+   - Umbriel 里鼠标拖拽缩放平铺窗口也会走这条 held-switch 路径
+     （`Cursor::processResizeTile()`），这与第 5 点“Woodland 交互拖拽必须瞬时”
+     是**主动的分歧**，不是照搬 Umbriel：Woodland 二期不打算让鼠标缩放走冻结模式。
+5. **交互式拖拽缩放排除在外**：`View::presentsCommittedSize` 生效时（抓取过程中，
+   或浮动窗口等待客户端应答时）完全不做拉伸，直接按真实提交内容的尺寸裁切显示，
+   只有最大化/还原/平铺重排这类程序化变化才走拉伸动画——这和我们现有 P1
+   "拖动过程中必须瞬时"的边界是一致的，二期不应该打破它。Umbriel 自己在鼠标拖拽
+   缩放平铺窗口时会走第 4 点的 held-switch（见上），Woodland **不跟进这一条**，
+   保持拖拽缩放全程瞬时，是相对 Umbriel 的主动简化，不是遗漏。
+6. **收尾保证**：动画名义上结束时，如果客户端还没真正提交新尺寸的 buffer，
+   继续拉伸旧内容直到真实 buffer 到位，而不是无条件在 duration 结束的那一刻
+   切换显示——避免"动画走完但窗口内容还是旧的"的空窗。判断“到位”同样不要求精确
+   等于目标尺寸，而是 configure serial 已确认 + buffer 尺寸相对旧值已变化（同第 4 点
+   `settleTiledSizeRequest` 的 `exact || changed` 标准），接受终端这类自选尺寸的客户端
+   （对应 Umbriel `completeLayoutMotion` 持有端点直到该条件满足）。
+
+这六点里，1/2/3 是尺寸拉伸本身要做的，4/5/6 是容易漏掉、决定观感是否稳的边界情况。
+建议落地顺序：先做 1+2+3（基本尺寸拉伸能跑），再补 6（收尾保证，避免 flaky），
+4 和 5 可以放到验收打磨阶段。
 
 ### P2：最小化/还原的消失与出现
 
@@ -249,10 +347,13 @@ X11 不适用本节：X11 的树由 `woodland_view_destroy()` 主动销毁。
 
 ### 4.5 damage 与 direct scanout
 
-- 动画每帧对涉及的 output 做 `wlr_damage_ring_add_whole()` +
-  `wlr_output_schedule_frame()`（照抄 `src/magnifier/magnifier.c` 的
-  `magnifier_apply()`）。局部化 damage（只 damaging 窗口外框）是二期优化：
-  窗口位移会连带背景模糊重算，局部化收益有限且易漏，先用整屏。
+- 动画 tick 不再调用 `wlr_damage_ring_add_whole()`，只调用
+  `wlr_output_schedule_frame()` 续帧（与 mango 一致）。节点属性变更
+  （位置、缩放 `dest_size`、透明度、SSD rect、阴影、模糊）统一由 wlroots/scenefx
+  的 `scene_node_update()` 自动合并旧可见区与新边界并上报局部 damage；实时模糊在
+  scenefx 的 `apply_blur_region()` 内自动按采样半径外扩，`output->optimized_blur`
+  仅绑定静态背景层，动画期间不受污染。若后续在真实 GPU 上发现圆角/阴影/模糊边缘残影，
+  再针对对应外扩区域补显式 damage，而非回退整屏。
 - **direct scanout 抑制**：全仓目前**没有任何抑制机制**，唯一相近手法在
   `src/ipc/inspect.c:270`（`wlr_output_lock_attach_render()` 包住
   `wlr_scene_output_build_state()`）。动画期必须照此在
@@ -312,22 +413,42 @@ enabled = true           # 总开关，false 时所有事件瞬间完成
 duration_ms = 160        # 默认时长，[0, 1000]
 curve = "ease-out-cubic"
 
-[animation.open]
-fade = true
+[animation.open]         # 开窗淡入（已实现）
+enabled = true
 duration_ms = 120
 
-[animation.close]
+[animation.close]        # 关闭淡出，基于快照（已实现）
+enabled = true
 duration_ms = 140
 
-[animation.geometry]     # 最大化/还原/平铺重排
+[animation.minimize]     # 最小化/还原淡出淡入（已实现）
+enabled = true
+duration_ms = 140
+
+[animation.geometry]     # 最大化/还原/平铺重排：仅位置补间，不拉伸尺寸（已实现）
 enabled = true
 duration_ms = 180
-curve = "ease-out-cubic"
+curve = "ease-out-cubic" # 仅 geometry 有独立曲线，其余事件用 [animation] curve
 
-[animation.workspace]    # P3，默认关
+[animation.workspace]    # P3：能解析，尚无消费方（暂未生效），默认关
 enabled = false
 duration_ms = 200
 ```
+
+**配置与实现对照**（与代码保持一致，改一边要改另一边）：
+
+| 配置键 | 消费方 | 状态 |
+| --- | --- | --- |
+| `[animation] enabled` / `duration_ms` / `curve` | 全部事件入口；`duration_ms` 继承给各事件 | 已生效 |
+| `[animation.open]` | `woodland_view_anim_begin_open()` | 已生效 |
+| `[animation.close]` | `woodland_view_fade_close_begin()` | 已生效 |
+| `[animation.minimize]` | `woodland_view_anim_begin_hide/show()` | 已生效 |
+| `[animation.geometry]`（含 `curve`） | `woodland_view_anim_begin_geometry()` | 已生效（仅位置） |
+| `[animation.workspace]` | 无 | **暂未生效**（P3 未做） |
+
+`[appearance] window_opacity` 对齐上游 `treeland` 语义，仅落盘并经 `treeland-appearance-v1`
+广播给客户端（wctl 标 `recorded_only`），**不**参与窗口动画；静息态窗口内容、SSD 与特效
+统一为 `1.0`。
 
 结构体 `struct woodland_config_animation` 放进 `include/woodland_config.h`，
 与 `woodland_config_effects` 并列。`enabled=false` 必须在**每一个** `begin_*`
@@ -435,7 +556,7 @@ headless 下用 `--debug-ctl` 驱动，配合 `wctl`：
 | 驱动 | output frame（全局 flush） | 帧驱动 + 三相位 | `output_schedule_frame` + 沿父链 damage 上抛 | output frame，**单 output 守卫**（照 magnifier） |
 | 几何模型 | 逻辑/渲染双几何 | 双几何 + 单调 easing | `animtr` 三通道 mask（position/alpha/angle） | 双几何，仅 `outer` 一个通道 + 独立 opacity |
 | 缓动 | cubic-bezier 二分 24 次 | spring 解析解 + cubic-bezier 字符串 | Newton-Raphson 8 次 + 二分回退 | cubic-bezier 二分 24 次，**不引入 spring** |
-| 关闭动画 | 自研 `wlr_scene_tree_snapshot()`（共享 buffer，rect 分支被注释掉、blur 跳过） | 快照 + 淡出 | 快照 | **一期只淡出**（不持有 view）；快照列二期 |
+| 关闭动画 | 自研 `wlr_scene_tree_snapshot()`（共享 buffer，rect 分支被注释掉、blur 跳过） | 快照 + 淡出 | 快照 | **快照淡出**（已实现，不持有 view） |
 | damage | 每帧整屏 | 局部 | 沿父链上抛后合并 | 每帧整屏（局部化二期） |
 | scanout 抑制 | 有 | 有 | 有 | **需新增**（`lock_attach_render`，全仓唯一相近手法在 `inspect.c:270`） |
 | 开关 | 配置 + 事件级 | 配置 + 事件级 | 配置 | `[animation]` 总开关 + 每事件子表，**`enabled=false` 行为逐字节回退** |
@@ -455,30 +576,54 @@ render pass；关闭动画先走"淡出"而非"快照"，这是唯一一处主�
 
 1. `src/anim/` 骨架：`ease.c`（曲线）+ `anim.c`（标量补间），从 magnifier 提取公共时钟与缓动。
 2. `[animation]` 配置段 + `enabled=false` / `duration_ms=0` 的瞬间完成语义。
-3. **开窗淡入**（P0 的一半）：map 后 0→1，叠乘 `[appearance] window_opacity`；
+3. **开窗淡入**（P0 的一半）：map 后 0→1（静息态统一 `1.0`，不叠乘 `window_opacity`）；
    `woodland_animation_tick()` 经 `server->hooks.animation` 挂到 `handle_frame()`
    （位于 `woodland_output_commit()` 之前），动画期加 `lock_attach_render` 抑制 scanout。
 4. **P1 位置补间**：`root_tree` 承载渲染偏移，逻辑几何（`scene_tree`）立即到位；尺寸不拉伸（见 §3 P1 修正）。
-5. `tests/unit/test_animation.c` + `tests/smoke/run_animation_smoke.sh`（淡入端点断言）。
+5. **P2 最小化/还原淡出淡入**：`view_sync_scene_visibility()` 最小化时先跑 1→0，结束后才 `set_enabled(false)`
+   （`hide_pending`）；还原时 0→1，淡出中途还原从当前值接着淡入。配置 `[animation.minimize]`。
+6. `tests/unit/test_animation.c` + `tests/smoke/run_animation_smoke.sh`（淡入端点断言）。
 
 **未做**（原计划在一期，已推迟）：
 
-- **关闭淡出**：见 §4.4 实测结论，需要快照，移到二期。
-- **P2 最小化/还原**的消失与出现。
-- `[animation.geometry]` / `[animation.workspace]` 配置项已能解析，但目前没有消费方。
+- `[animation.workspace]` 配置项能解析，但没有消费方（P3 未做，暂未生效）。
+  （`[animation.geometry]` 已由位置补间消费。）
 
 验收口径：`--suite quick` 含新用例通过；`-Deffects=false` 下淡入照常；
 `[animation] enabled=false` 下行为与未引入动画系统时一致（`smoke-assert` 即以此配置运行）。
 
 ### 9.2 二期
 
-- P1 尺寸拉伸：基于快照，与关窗快照一起做（见 §3 P1 修正）。
+已完成：**关闭淡出（快照）**。`src/shell/view_fade.c`：xdg 在 `pre_unmap`（先于
+`wlr_scene_xdg_surface_create` 注册，因此早于 wlroots `subsurface_tree` 关掉内容）、
+X11 在 `woodland_view_unmap()` 开头（先于 `woodland_view_anim_cancel()` 以保留滑移偏移），
+遍历 `root_tree` 复制非全透明 buffer 节点（常规 buffer 共享 `wlr_buffer`，含 SSD 标题栏 buffer；
+显式同步 buffer 先做带 acquire/release fence 的同步离屏像素拷贝，不可用时跳过快照；
+不带 shadow/blur/rect），紧挨源 `root_tree` 上方挂在同一父节点（`root->parent`）下
+保留既有层级顺序（如置顶窗口），并在 `view_place_in_layer()` 里把同层/高层仍在淡出的快照
+作为上限，避免 monocle 关闭焦点交接时接替窗口立刻盖住快照。每个 buffer 从快照时捕获的
+`sb->opacity` 按淡出系数递减到 0。快照 buffer 的 `point_accepts_input` 恒假，不截获输入；
+淡出项只持树指针，不反查 view。`[animation.close]` 控制开关与时长。
+冒烟：`simple_ssd --close-on-request` 触发真实 unmap（含 monocle 双窗叠放用例）。
+
+已完成：**P1 位置/尺寸双时间线与实时拉伸**（草案第 1/2/3/5 点）。`[animation.geometry]`
+控制位置、`[animation.geometry_resize]` 控制尺寸（默认继承前者）；统一以**内容宽高**插值，
+仅缩放主客户端 surface 与其 Wayland subsurface（跳过 SSD buffer 与 `remote_subsurface`），
+同步 SSD 展示尺寸（`layout_w/layout_h`，跳过 Pango 每帧重排并同步 `buttons_hidden`）与
+阴影/模糊；补间结束/收尾/取消时统一复位客户端 buffer、SSD 与特效。
+
+仍待做：
+
+- **P1 收尾增强**：草案第 6 点（客户端尚未提交新尺寸 buffer 时继续拉伸到 `exact || changed`）
+  与可选的 `wait_for_redraw`（草案第 4 点）。
+- **锚点结论（替代原"落地后改中心"待办）**：位置和尺寸拆成独立时间线后，各自仍以
+  左上角为插值原点（`dest_size` 本来就是从 buffer 左上角拉伸），角点对齐继续是
+  两条时间线插值的自然结果——不单独引入中心/标题栏锚点，避免位置按中心走、
+  尺寸按左上角走导致中途角点对不齐（见 §3 P1 的锚点讨论与二期草案第 1 点）。
+  这条待办到此结清，不再是"尺寸拉伸之后再决定"的开放问题。
 - damage 局部化（按窗口外框 + 模糊影响域）。
-- 关闭快照（自研 `wlr_scene_tree_snapshot` 等价物）：按 §4.4 的 mango 做法共享 buffer、
-  不克隆 shadow/blur；先验证 unmap 回调内 `surface->buffer` 可读，再实现；
-  需要补 `smoke-animation-close`（`simple_ssd` 加 `--close-on-request`：收到 close 即
-  attach NULL 并退出，用来触发真实 unmap）。
-- P3 工作区位移过渡转正。
+- 快照目前不含 shadow/blur/rect，淡出时阴影与纯色边框会先消失；需要时再评估克隆。
+- P3 工作区位移过渡转正（让 `[animation.workspace]` 有消费方）。
 
 ### 9.3 三期（不承诺）
 

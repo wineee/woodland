@@ -231,6 +231,63 @@ static void test_xwayland_native_resolution_and_xsettings(void)
 
     wlr_scene_node_destroy(&xv.scene_tree->node);
     wlr_scene_node_destroy(&xsrv.scene->tree.node);
+
+    /* 3b. native_resolution = false 且存在负坐标输出时：仍通过 xwl_map 做位置平移（scale == 1） */
+    {
+        struct wlr_output *o_top = add_scaled_headless(backend, layout, 2560, 1440, 1.0f, 0, -1440);
+        struct woodland_server nsrv = {0};
+        nsrv.display = disp;
+        nsrv.event_loop = loop;
+        nsrv.backend = backend;
+        nsrv.output_layout = layout;
+        nsrv.scene = wlr_scene_create();
+        assert(nsrv.scene != NULL);
+        wl_list_init(&nsrv.outputs);
+        wl_list_init(&nsrv.views);
+
+        struct woodland_output wo_bot = {.server = &nsrv, .id_bit = 1, .wlr_output = o_frac};
+        struct woodland_output wo_top = {.server = &nsrv, .id_bit = 2, .wlr_output = o_top};
+        wl_list_insert(&nsrv.outputs, &wo_bot.link);
+        wl_list_insert(&nsrv.outputs, &wo_top.link);
+        nsrv.xwl_map.enabled = false;
+        assert(woodland_xwl_map_update(&nsrv.xwl_map, layout));
+
+        struct wlr_xwayland_surface nxs = {
+            .x = 0,
+            .y = 0,
+            .width = 800,
+            .height = 600,
+            .decorations = WLR_XWAYLAND_SURFACE_DECORATIONS_NO_BORDER |
+                           WLR_XWAYLAND_SURFACE_DECORATIONS_NO_TITLE,
+        };
+        struct woodland_view nxv = {
+            .server = &nsrv,
+            .id = 43,
+            .type = WOODLAND_VIEW_XWAYLAND,
+            .xwayland_surface = &nxs,
+            .scene_tree = wlr_scene_tree_create(&nsrv.scene->tree),
+            .deco_csd = true,
+            .placed = true,
+        };
+        wlr_scene_node_set_position(&nxv.scene_tree->node, 100, 200);
+
+        struct woodland_xwl_region reg = {0};
+        assert(woodland_xwl_view_region(&nxv, &reg));
+        assert(reg.scale == 1.0);
+
+        struct wlr_box ncbox = {0};
+        woodland_view_content_box(&nxv, &ncbox);
+        assert(ncbox.width == 800 && ncbox.height == 600);
+
+        woodland_view_request_size(&nxv, 800, 600);
+        struct wlr_box expected_bot = woodland_xwl_map_x_box(&nsrv.xwl_map, o_frac);
+        assert(expected_bot.y == 1440);
+        assert(nxs.x == 100 && nxs.y == 200 + 1440);
+        assert(nxs.width == 800 && nxs.height == 600);
+
+        wlr_scene_node_destroy(&nxv.scene_tree->node);
+        wlr_scene_node_destroy(&nsrv.scene->tree.node);
+    }
 #endif
 
     wlr_output_layout_destroy(layout);
@@ -941,6 +998,19 @@ int main(void)
     woodland_view_update_taskbar_presence(&xv);
     assert(xv.toplevel_handle != NULL);
 
+    /* 9b. 规则 skip_taskbar：TRUE 销毁 handle；FALSE 只是不干预，不覆盖客户端自己设的 */
+    xv.policy.skip_taskbar = WOODLAND_TRI_TRUE;
+    assert(!woodland_view_wants_foreign_toplevel(&xv));
+    woodland_view_update_taskbar_presence(&xv);
+    assert(xv.toplevel_handle == NULL);
+    xv.policy.skip_taskbar = WOODLAND_TRI_FALSE;
+    woodland_view_update_taskbar_presence(&xv);
+    assert(xv.toplevel_handle != NULL);
+    xs_normal.skip_taskbar = true;
+    assert(!woodland_view_wants_foreign_toplevel(&xv)); /* FALSE 不压过客户端 */
+    xs_normal.skip_taskbar = false;
+    xv.policy.skip_taskbar = WOODLAND_TRI_UNSET;
+
     /* 10. unmap 时自动销毁 handle */
     xv.mapped = false;
     woodland_view_update_taskbar_presence(&xv);
@@ -1063,6 +1133,86 @@ int main(void)
     assert(child_v.link.next == &parent_v.link);
     assert(parent_v.link.next == &other_v.link);
 
+    /* 2.3 X11 restack 兄弟查找：跳过 XDG、OR、未入 stack_link 与不同 xwm 的窗口 */
+    {
+        struct wlr_xwm *dummy_xwm = (struct wlr_xwm *)0x1;
+        struct wlr_xwm *other_xwm = (struct wlr_xwm *)0x2;
+        struct wl_list stack_head;
+        wl_list_init(&stack_head);
+
+        struct wlr_xwayland_surface a_xs = {.xwm = dummy_xwm};
+        struct wlr_xwayland_surface b_xs = {.xwm = dummy_xwm};
+        struct wlr_xwayland_surface or_xs = {.xwm = dummy_xwm, .override_redirect = true};
+        struct wlr_xwayland_surface unstacked_xs = {.xwm = dummy_xwm};
+        struct wlr_xwayland_surface foreign_xs = {.xwm = other_xwm};
+        wl_list_init(&unstacked_xs.stack_link);
+        wl_list_insert(&stack_head, &a_xs.stack_link);
+        wl_list_insert(&stack_head, &b_xs.stack_link);
+        wl_list_insert(&stack_head, &or_xs.stack_link);
+        wl_list_insert(&stack_head, &foreign_xs.stack_link);
+
+        struct woodland_view a_v = {
+            .server = &server,
+            .type = WOODLAND_VIEW_XWAYLAND,
+            .xwayland_surface = &a_xs,
+            .mapped = true,
+            .always_on_top = true,
+        };
+        struct woodland_view or_v = {
+            .server = &server,
+            .type = WOODLAND_VIEW_XWAYLAND,
+            .xwayland_surface = &or_xs,
+            .mapped = true,
+        };
+        struct woodland_view unstacked_v = {
+            .server = &server,
+            .type = WOODLAND_VIEW_XWAYLAND,
+            .xwayland_surface = &unstacked_xs,
+            .mapped = true,
+        };
+        struct woodland_view foreign_v = {
+            .server = &server,
+            .type = WOODLAND_VIEW_XWAYLAND,
+            .xwayland_surface = &foreign_xs,
+            .mapped = true,
+        };
+        struct woodland_view xdg_v = {
+            .server = &server,
+            .type = WOODLAND_VIEW_XDG,
+            .mapped = true,
+        };
+        struct woodland_view b_v = {
+            .server = &server,
+            .type = WOODLAND_VIEW_XWAYLAND,
+            .xwayland_surface = &b_xs,
+            .mapped = true,
+        };
+
+        /* server.views 顺序（顶 -> 底）：A -> OR -> unstacked -> foreign -> XDG -> B */
+        wl_list_insert(&server.views, &b_v.link);
+        wl_list_insert(&server.views, &xdg_v.link);
+        wl_list_insert(&server.views, &foreign_v.link);
+        wl_list_insert(&server.views, &unstacked_v.link);
+        wl_list_insert(&server.views, &or_v.link);
+        wl_list_insert(&server.views, &a_v.link);
+
+        assert(woodland_xwayland_restack_sibling(&b_v) == &a_xs);
+        assert(woodland_xwayland_restack_sibling(&a_v) == NULL);
+
+        /* 把 B 移到 A 之上后：B 为最高层，A 的上方兄弟为 B */
+        wl_list_remove(&b_v.link);
+        wl_list_insert(&server.views, &b_v.link);
+        assert(woodland_xwayland_restack_sibling(&b_v) == NULL);
+        assert(woodland_xwayland_restack_sibling(&a_v) == &b_xs);
+
+        wl_list_remove(&b_v.link);
+        wl_list_remove(&a_v.link);
+        wl_list_remove(&or_v.link);
+        wl_list_remove(&unstacked_v.link);
+        wl_list_remove(&foreign_v.link);
+        wl_list_remove(&xdg_v.link);
+    }
+
     server.hooks.xwayland = NULL;
     wl_list_remove(&other_v.link);
     wl_list_remove(&child_v.link);
@@ -1088,6 +1238,157 @@ int main(void)
     server.backend = NULL;
     wl_display_destroy(server.display);
     server.display = NULL;
+
+    /* 5. woodland_xrm_merge_dpi / extract_dpi / replace_dpi：保留非 Xft.dpi 条目与续行 */
+    {
+        char out[256];
+        size_t n = woodland_xrm_merge_dpi(NULL, 0, 120, out, sizeof(out));
+        assert(n > 0 && strcmp(out, "Xft.dpi:\t120\n") == 0);
+
+        const char *existing =
+            "XTerm*faceName: Monospace\n"
+            "  Xft.dpi: 96\n"
+            "URxvt.font: xft:Mono";
+        n = woodland_xrm_merge_dpi(existing, strlen(existing), 144, out, sizeof(out));
+        assert(n > 0);
+        assert(strcmp(out,
+                      "XTerm*faceName: Monospace\n"
+                      "URxvt.font: xft:Mono\n"
+                      "Xft.dpi:\t144\n") == 0);
+
+        /* 其他资源的多行续行里恰好出现 Xft.dpi: 不得被误删 */
+        const char *cont_other =
+            "Foo*label: hello\\\n"
+            "Xft.dpi: 96\n"
+            "Bar: 1\n";
+        n = woodland_xrm_merge_dpi(cont_other, strlen(cont_other), 144, out, sizeof(out));
+        assert(n > 0);
+        assert(strcmp(out,
+                      "Foo*label: hello\\\n"
+                      "Xft.dpi: 96\n"
+                      "Bar: 1\n"
+                      "Xft.dpi:\t144\n") == 0);
+        char extracted[128];
+        size_t ext_len = 0;
+        assert(!woodland_xrm_extract_dpi(cont_other, strlen(cont_other),
+                                         extracted, sizeof(extracted), &ext_len));
+        assert(ext_len == 0);
+
+        /* 多行 Xft.dpi 应整条移除替换 */
+        const char *cont_dpi =
+            "Xft.dpi: \\\n"
+            "  96\n"
+            "Bar: 1\n";
+        n = woodland_xrm_merge_dpi(cont_dpi, strlen(cont_dpi), 120, out, sizeof(out));
+        assert(n > 0);
+        assert(strcmp(out, "Bar: 1\nXft.dpi:\t120\n") == 0);
+
+        /* 双反斜杠转义后不是续行，下一行 Xft.dpi 仍会被识别并提取/替换 */
+        const char *escaped_bs =
+            "Foo: bar\\\\\n"
+            "Xft.dpi: 96\n";
+        assert(woodland_xrm_extract_dpi(escaped_bs, strlen(escaped_bs),
+                                        extracted, sizeof(extracted), &ext_len));
+        assert(ext_len == strlen("Xft.dpi: 96") && strcmp(extracted, "Xft.dpi: 96") == 0);
+        n = woodland_xrm_merge_dpi(escaped_bs, strlen(escaped_bs), 144, out, sizeof(out));
+        assert(n > 0);
+        assert(strcmp(out, "Foo: bar\\\\\nXft.dpi:\t144\n") == 0);
+
+        /* extract_dpi 取最后一个条目 */
+        const char *multi_dpi =
+            "Xft.dpi: 96\n"
+            "Bar: 1\n"
+            "Xft.dpi:\t120\n";
+        assert(woodland_xrm_extract_dpi(multi_dpi, strlen(multi_dpi),
+                                        extracted, sizeof(extracted), &ext_len));
+        assert(strcmp(extracted, "Xft.dpi:\t120") == 0);
+
+        /* replace_dpi 移除与恢复 */
+        size_t rlen = 0;
+        assert(woodland_xrm_replace_dpi(multi_dpi, strlen(multi_dpi), NULL,
+                                        out, sizeof(out), &rlen));
+        assert(rlen == strlen("Bar: 1\n") && strcmp(out, "Bar: 1\n") == 0);
+
+        const char *only_dpi = "Xft.dpi:\t144\n";
+        assert(woodland_xrm_replace_dpi(only_dpi, strlen(only_dpi), NULL,
+                                        out, sizeof(out), &rlen));
+        assert(rlen == 0 && out[0] == '\0');
+
+        assert(woodland_xrm_replace_dpi("Bar: 1\nXft.dpi:\t144\n",
+                                        strlen("Bar: 1\nXft.dpi:\t144\n"),
+                                        "Xft.dpi: 96", out, sizeof(out), &rlen));
+        assert(strcmp(out, "Bar: 1\nXft.dpi: 96\n") == 0);
+
+        /* 结尾畸形未闭合续行不能吞掉追加的 Xft.dpi */
+        const char *eof_cont = "Foo: bar\\";
+        n = woodland_xrm_merge_dpi(eof_cont, strlen(eof_cont), 144, out, sizeof(out));
+        assert(n > 0 && strcmp(out, "Foo: bar\\\n\nXft.dpi:\t144\n") == 0);
+
+        char tiny[8];
+        assert(woodland_xrm_merge_dpi(NULL, 0, 120, tiny, sizeof(tiny)) == 0);
+    }
+
+#if WOODLAND_HAVE_XWAYLAND
+    /* 6. woodland_xwayland_move_by_wid()：区分 scaled out-of-range 与 no-window */
+    {
+        struct wl_display *mdisp = wl_display_create();
+        assert(mdisp != NULL);
+        struct wl_event_loop *mloop = wl_display_get_event_loop(mdisp);
+        struct wlr_backend *mbackend = wlr_headless_backend_create(mloop);
+        assert(mbackend != NULL);
+        struct wlr_output_layout *mlayout = wlr_output_layout_create(mdisp);
+        assert(mlayout != NULL);
+        struct wlr_output *mo = add_scaled_headless(mbackend, mlayout, 3840, 2160, 2.0f, 0, 0);
+
+        struct woodland_server msrv = {0};
+        msrv.display = mdisp;
+        msrv.event_loop = mloop;
+        msrv.backend = mbackend;
+        msrv.output_layout = mlayout;
+        msrv.scene = wlr_scene_create();
+        assert(msrv.scene != NULL);
+        wl_list_init(&msrv.outputs);
+        wl_list_init(&msrv.views);
+        wl_list_init(&msrv.xwayland_unmanaged);
+
+        struct woodland_output mwo = {.server = &msrv, .id_bit = 1, .wlr_output = mo};
+        wl_list_insert(&msrv.outputs, &mwo.link);
+        msrv.xwl_map.enabled = true;
+        assert(woodland_xwl_map_update(&msrv.xwl_map, mlayout));
+
+        struct wlr_xwayland_surface mxs = {
+            .window_id = 0x1234,
+            .width = 200,
+            .height = 100,
+        };
+        struct woodland_view mv = {
+            .server = &msrv,
+            .id = 99,
+            .type = WOODLAND_VIEW_XWAYLAND,
+            .xwayland_surface = &mxs,
+            .scene_tree = wlr_scene_tree_create(&msrv.scene->tree),
+            .mapped = true,
+        };
+        wl_list_insert(&msrv.views, &mv.link);
+
+        uint32_t vid = 0;
+        bool is_unm = false;
+        assert(woodland_xwayland_move_by_wid(&msrv, 0x9999, 100, 100, &vid, &is_unm) ==
+               WOODLAND_XWL_MOVE_NO_WINDOW);
+        /* 布局坐标 20000 在 int16 内，但 2x 放大为 40000 越界 */
+        assert(woodland_xwayland_move_by_wid(&msrv, 0x1234, 20000, 0, &vid, &is_unm) ==
+               WOODLAND_XWL_MOVE_OUT_OF_RANGE);
+        assert(woodland_xwayland_move_by_wid(&msrv, 0x1234, 40000, 0, &vid, &is_unm) ==
+               WOODLAND_XWL_MOVE_OUT_OF_RANGE);
+
+        wl_list_remove(&mv.link);
+        wlr_scene_node_destroy(&mv.scene_tree->node);
+        wlr_scene_node_destroy(&msrv.scene->tree.node);
+        wlr_output_layout_destroy(mlayout);
+        wlr_backend_destroy(mbackend);
+        wl_display_destroy(mdisp);
+    }
+#endif
 
     test_xwayland_native_resolution_and_xsettings();
     return 0;

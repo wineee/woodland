@@ -59,8 +59,8 @@ Woodland 是一个基于 C + wlroots 的通用轻量 Wayland 合成器，核心�
 
 | 维度 | 决定 |
 | --- | --- |
-| 语言 | C23 |
-| wlroots | meson wrap 下载，**锁定上游 0.21-dev commit（`f72f25fc`）** |
+| 语言 | C23（meson >= 1.4 时 `c23,c11`，旧版回退 c11，与 wlroots 一致） |
+| wlroots | meson wrap 下载，**锁定上游 0.21-dev commit（`a4eec81e`）** |
 | 渲染 | wlr_scene + scenefx + wlr_renderer（gles2 / vulkan / pixman 后端） |
 | 构建 | meson + meson wrap（scenefx、wlroots 均经 wrap 下载） |
 | 许可证 | GPL-2.0-only |
@@ -160,7 +160,7 @@ struct woodland_layout {
 | `treeland-window-transition-unstable-v1` | 窗口打开/关闭转场；无特效时退化为即时显示 |
 | `treeland-snap-target-unstable-v1` | 吸附区域提示 |
 | `treeland-appearance-unstable-v1` | 只读外观查询（光标/字体/图标主题等） |
-| `treeland-decoration-unstable-v1` | 逐窗口 SSD 定制（圆角/阴影/边框/标题栏） |
+| `treeland-decoration-unstable-v1` | 逐表面装饰定制（toplevel SSD、layer-shell、popup；CSD 窗口忽略） |
 | `treeland-output-uuid-unstable-v1` | 输出稳定 uuid 身份 |
 | `treeland-output-uuid-head-unstable-v1` | 禁用输出的 uuid 身份 |
 
@@ -278,8 +278,8 @@ struct woodland_layout {
 
 ## 13. 构建与目录约定
 
-- 构建：meson + meson wrap。**wlroots 与 scenefx 均通过 meson wrap 下载**（不 vendored），锁定 commit：wlroots `f72f25fc`（0.21.0-dev）、scenefx `40c7188f`（0.5.0 + `scenefx-wlroots-0.21.patch`）。
-- `subprojects/wlroots.wrap`（revision = `f72f25fc3662ebeb007a6b670eab482e1ade9ead`）与 `subprojects/scenefx.wrap`（revision = `40c7188fe44e0701987ae690f7bbef7376efa8d4`，`diff_files = scenefx-wlroots-0.21.patch`），参考 swayfx 的 `subproject('scenefx', required: false)` + `dependency('scenefx-0.5', fallback: 'scenefx')` 写法。
+- 构建：meson + meson wrap。**wlroots 与 scenefx 均通过 meson wrap 下载**（不 vendored），锁定 commit：wlroots `a4eec81e`（0.21.0-dev）、scenefx `40c7188f`（0.5.0 + `scenefx-wlroots-0.21.patch`）。
+- `subprojects/wlroots.wrap`（revision = `a4eec81e06dec52e26d3d4f7d823a34bd1b340bb`）与 `subprojects/scenefx.wrap`（revision = `40c7188fe44e0701987ae690f7bbef7376efa8d4`，`diff_files = scenefx-wlroots-0.21.patch`），参考 swayfx 的 `subproject('scenefx', required: false)` + `dependency('scenefx-0.5', fallback: 'scenefx')` 写法。
 - 依赖（运行时最小集）：libinput、xkbcommon、pixman、libdrm、libseat/libsystemd(logind)、libdisplay-info、wayland、wlroots(经 wrap)、scenefx(随 effects，经 wrap；effects 默认启用)。
 - 编译期 feature flags（`meson_options.txt`）：`effects`（默认 true，启用时引入 scenefx，关闭时退回 wlroots 直出）、`xwayland`（默认 true）。
 

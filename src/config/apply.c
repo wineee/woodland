@@ -3,6 +3,7 @@
 #include "effect.h"
 #include "magnifier.h"
 #include "protocol.h"
+#include "rule_apply.h"
 #include "seat.h"
 #include "ssd.h"
 #include "toml.h"
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wayland-util.h>
 #include <wlr/types/wlr_keyboard.h>
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
@@ -198,8 +200,50 @@ void woodland_config_apply(struct woodland_server *server, struct woodland_confi
 
     /* 8. 替换配置指针并销毁旧配置 */
     server->config = new_config;
+
+    /*
+     * 窗口规则：rule_set 借用 config 里摊平的数组，不拥有它。所以必须先让它指向
+     * 新 config，再销毁旧 config——顺序反了 rule_set 就悬空在已释放的内存上。
+     * 零条规则是合法状态（引擎判 count == 0 直接返回），这里置空即可。
+     */
+    woodland_rule_set_init(&server->rule_set, new_config->flat_rules, new_config->nwindow_rules);
+
     if (old_config) {
         woodland_config_destroy(old_config);
+    }
+
+    /*
+     * 已映射的窗口按新规则重求值。只有持续属性会被重新应用：一次性动作
+     * （geometry / center / workspace / output）没有 apply 路径，已经摆好的窗口
+     * 不会被热重载挪走。未映射的窗口 first_map 时自会求值，这里不碰。
+     *
+     * 必须先快照再遍历：重求值可能触发 always_on_top 变化，view_raise() 会把
+     * 当前节点及其父/子窗口链从 server->views 摘下重插到别处（focus_fallback 也可能
+     * 抬升其他窗口）。即使使用 wl_list_for_each_safe，也只缓存了单一 tmp 节点；
+     * 若未访问的节点（如子窗口）被提前移走，仍可能跳过或重复访问（同 focus.c:view_raise()）。
+     */
+    if (server->views.next && !wl_list_empty(&server->views)) {
+        struct wl_array snapshot;
+        wl_array_init(&snapshot);
+        struct woodland_view *rv;
+        wl_list_for_each(rv, &server->views, link)
+        {
+            if (!rv->mapped || rv->destroying) {
+                continue;
+            }
+            struct woodland_view **entry = wl_array_add(&snapshot, sizeof(*entry));
+            if (entry) {
+                *entry = rv;
+            }
+        }
+        struct woodland_view **slot;
+        wl_array_for_each(slot, &snapshot)
+        {
+            if ((*slot)->mapped && !(*slot)->destroying) {
+                woodland_view_rules_reeval(*slot);
+            }
+        }
+        wl_array_release(&snapshot);
     }
 
     /*

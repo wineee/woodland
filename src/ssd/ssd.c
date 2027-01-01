@@ -73,14 +73,27 @@ struct woodland_ssd {
     struct woodland_text_buffer *title_text;
     struct wlr_scene_buffer *title_icon; // 标题栏应用图标
     char *icon_key;                      // 当前加载图标使用的 app_id 键
+    uint64_t icon_serial;                // 当前加载的客户端图标版本
+    int icon_size;                       // 当前加载的图标逻辑边长
     enum woodland_ssd_part hover_part;   // 悬停的按钮（NONE = 无）
     enum woodland_ssd_part pressed_part; // 按下的按钮（NONE = 无）
-    int width;                           /* 内容宽（缓存的几何） */
-    int height;                          /* 内容高 */
+    int width;                           /* 内容宽（缓存的几何，逻辑真值） */
+    int height;                          /* 内容高（逻辑真值） */
+    /*
+     * 布局用的展示宽高：平时与 width/height 同步，P1 尺寸补间期间由
+     * woodland_ssd_update_geometry() 单独改写成插值中的展示尺寸，
+     * 让 ssd_layout() 及其内部几何计算（边框/描边/按钮）跟着动画走，
+     * 而不触碰上面 width/height 这个逻辑真值——self_check 等其他代码
+     * 读 width/height 时必须始终等于真实内容尺寸，不能看到动画中间值。
+     */
+    int layout_w;
+    int layout_h;
+    bool layout_override;                /* true = 尺寸补间中，ssd_update 不覆写 layout_w/h */
     /* corner_radius 移动至上方的 #if WOODLAND_HAVE_EFFECTS 块内 */
     bool maximized;                      /* 缓存的最大化状态 */
     bool buttons_hidden;                 /* 窗口太窄，三个按钮整组收起（见 ssd_layout） */
     float scale;                         /* 渲染当前使用的输出缩放 */
+    float opacity;                       /* 动画透明度系数 [0, 1]，默认 1.0 */
 };
 
 /* 内容尺寸来源：走 view 的双后端访问器（xdg base geometry / X11 窗口尺寸） */
@@ -92,6 +105,17 @@ static void ssd_content_size(struct woodland_view *view, int *w, int *h)
     *h = content.height;
 }
 
+/*
+ * 规则 decoration = none：合成器既不画装饰也不让客户端画，但窗口四周的 resize
+ * 抓取区还在。实现上不是"没有 SSD"（那样抓取区也没了，命中测试挂在 SSD 对象上），
+ * 而是把标题栏高度与边框宽度都折成 0，让边距、几何、命中、按钮排版一并归零；
+ * 抓取区宽度取 max(边框, grab_width)，边框为 0 时仍是 grab_width。
+ */
+static bool ssd_deco_none(const struct woodland_view *view)
+{
+    return view && view->policy.decoration == WOODLAND_RULE_DECO_NONE;
+}
+
 static int ssd_titlebar_height(const struct woodland_view *view)
 {
     /*
@@ -101,7 +125,7 @@ static int ssd_titlebar_height(const struct woodland_view *view)
      * 测试、按钮排版全都走这个函数或 ssd_border_width()，改一处就全线生效，
      * 不会出现"标题栏没了但边距还留着 26px"这种只改一半的状态。
      */
-    if (view && view->ssd_overrides.titlebar_hidden) {
+    if (ssd_deco_none(view) || (view && view->ssd_overrides.titlebar_hidden)) {
         return 0;
     }
     if (view && view->server && view->server->config) {
@@ -121,6 +145,9 @@ static float ssd_view_scale(struct woodland_view *view)
 
 static int ssd_border_width(const struct woodland_view *view)
 {
+    if (ssd_deco_none(view)) {
+        return 0;
+    }
     /* 客户端接管宽度后，配置里的 border_width 对这个窗口失效（协议 §opt-in） */
     if (view && view->ssd_overrides.border_set) {
         return view->ssd_overrides.border_width;
@@ -406,7 +433,7 @@ void woodland_ssd_get_margins_for_mode(struct woodland_view *view,
     }
     /* CSD（客户端自绘）与 fullscreen 以及配置关闭都没有服务端装饰占用空间 */
     if ((view->server && view->server->config && !view->server->config->ssd.enabled) ||
-        view->deco_csd || mode == WOODLAND_VIEW_MODE_FULLSCREEN) {
+        woodland_view_uses_csd(view) || mode == WOODLAND_VIEW_MODE_FULLSCREEN) {
         return;
     }
     int th = ssd_titlebar_height(view);
@@ -463,8 +490,8 @@ static void ssd_frame_geometry(const struct woodland_ssd *ssd, int *out_x, int *
     int b = ssd_border_width(ssd->view);
     *out_x = -b;
     *out_y = -ssd_titlebar_height(ssd->view) - b;
-    *out_w = ssd->width + 2 * b;
-    *out_h = ssd->height + ssd_titlebar_height(ssd->view) + 2 * b;
+    *out_w = ssd->layout_w + 2 * b;
+    *out_h = ssd->layout_h + ssd_titlebar_height(ssd->view) + 2 * b;
 }
 
 /*
@@ -493,7 +520,7 @@ static void ssd_apply_frame_corners(struct woodland_ssd *ssd)
     wlr_scene_rect_set_corner_radii(ssd->titlebar, corner_radii_new(tl, tr, 0, 0));
 
     struct clipped_region clip = clipped_region_get_default();
-    clip.area = (struct wlr_box){b, b, ssd->width, th + ssd->height};
+    clip.area = (struct wlr_box){b, b, ssd->layout_w, th + ssd->layout_h};
     clip.corners = corner_radii_new(tl, tr, br, bl);
     wlr_scene_rect_set_clipped_region(ssd->frame, clip);
 }
@@ -501,8 +528,8 @@ static void ssd_apply_frame_corners(struct woodland_ssd *ssd)
 static void ssd_border_geometry(const struct woodland_ssd *ssd, int index, int *out_x, int *out_y,
                                 int *out_w, int *out_h)
 {
-    int w = ssd->width;
-    int h = ssd->height;
+    int w = ssd->layout_w;
+    int h = ssd->layout_h;
     int th = ssd_titlebar_height(ssd->view);
     int b = ssd_border_width(ssd->view);
     switch (index) {
@@ -538,8 +565,8 @@ static void ssd_border_geometry(const struct woodland_ssd *ssd, int index, int *
 static void ssd_border_hit_geometry(const struct woodland_ssd *ssd, int index, int *out_x, int *out_y,
                                     int *out_w, int *out_h)
 {
-    int w = ssd->width;
-    int h = ssd->height;
+    int w = ssd->layout_w;
+    int h = ssd->layout_h;
     int th = ssd_titlebar_height(ssd->view);
     int g = ssd_grab_width(ssd->view);
     switch (index) {
@@ -585,8 +612,36 @@ static int button_index(enum woodland_ssd_part part)
     }
 }
 
-/* 按 hover/pressed 状态刷新按钮底色（图标不动，只叠一层半透明覆盖） */
-static void ssd_update_buttons(struct woodland_ssd *ssd)
+/* 按 opacity ∈ [0,1] 缩放 premultiplied RGBA 四个分量。 */
+static void ssd_scale_color(float c[4], float opacity)
+{
+    c[0] *= opacity;
+    c[1] *= opacity;
+    c[2] *= opacity;
+    c[3] *= opacity;
+}
+
+static void ssd_apply_frame_colors(struct woodland_ssd *ssd)
+{
+    struct woodland_view *view = ssd->view;
+    float tc[4];
+    ssd_get_titlebar_color(view, ssd->active, tc);
+    ssd_scale_color(tc, ssd->opacity);
+    wlr_scene_rect_set_color(ssd->titlebar, tc);
+    float bc[4];
+    ssd_get_border_color(view, ssd->active, bc);
+    ssd_scale_color(bc, ssd->opacity);
+#if WOODLAND_HAVE_EFFECTS
+    wlr_scene_rect_set_color(ssd->frame, bc);
+#else
+    for (int i = 0; i < BORDER_COUNT; i++) {
+        wlr_scene_rect_set_color(ssd->border[i], bc);
+    }
+#endif
+}
+
+/* 只刷新按钮底色矩形（不在动画每帧里重新栅格化 cairo 图标）。 */
+static void ssd_apply_button_bg_colors(struct woodland_ssd *ssd)
 {
     int hovered = button_index(ssd->hover_part);
     int pressed = button_index(ssd->pressed_part);
@@ -611,9 +666,24 @@ static void ssd_update_buttons(struct woodland_ssd *ssd)
             }
         }
         if (color) {
-            wlr_scene_rect_set_color(ssd->button_bg[i], color);
+            float scaled[4];
+            memcpy(scaled, color, sizeof(scaled));
+            ssd_scale_color(scaled, ssd->opacity);
+            wlr_scene_rect_set_color(ssd->button_bg[i], scaled);
         }
         wlr_scene_node_set_enabled(&ssd->button_bg[i]->node, color != NULL);
+    }
+}
+
+/* 按 hover/pressed 状态刷新按钮底色（图标不动，只叠一层半透明覆盖） */
+static void ssd_update_buttons(struct woodland_ssd *ssd)
+{
+    ssd_apply_button_bg_colors(ssd);
+    int hovered = button_index(ssd->hover_part);
+    int pressed = button_index(ssd->pressed_part);
+    if (ssd_titlebar_height(ssd->view) <= 0 || ssd->buttons_hidden) {
+        hovered = -1;
+        pressed = -1;
     }
 
     /* 关闭按钮悬停/按压时切换为鲜明的白色图标 */
@@ -636,9 +706,9 @@ static void ssd_update_buttons(struct woodland_ssd *ssd)
  * 节点的尺寸还停在上一次的值，位置也还在内容上方，让它们留在那儿只会被
  * 上一个分支（ssd_apply_state）关掉，重排反而会把 0 高的矩形算进去。
  */
-static void ssd_layout(struct woodland_ssd *ssd)
+static void ssd_layout_impl(struct woodland_ssd *ssd, bool relayout_text)
 {
-    int w = ssd->width;
+    int w = ssd->layout_w;
     int th = ssd_titlebar_height(ssd->view);
     if (th > 0) {
         /* 标题栏：内容顶部上方 */
@@ -724,8 +794,10 @@ static void ssd_layout(struct woodland_ssd *ssd)
             avail_w = 1;
         }
         const float *text_color = ssd_title_text_color(ssd->view, ssd->active);
-        woodland_text_buffer_update(ssd->title_text, ssd->view->title, avail_w, th, text_color,
-                                    ssd->scale, ssd_font(ssd->view));
+        if (relayout_text) {
+            woodland_text_buffer_update(ssd->title_text, ssd->view->title, avail_w, th, text_color,
+                                        ssd->scale, ssd_font(ssd->view));
+        }
 
         int title_w = woodland_text_buffer_get_width(ssd->title_text);
         int tx = (w - title_w) / 2;
@@ -742,18 +814,26 @@ static void ssd_layout(struct woodland_ssd *ssd)
     }
 }
 
+static void ssd_layout(struct woodland_ssd *ssd)
+{
+    ssd_layout_impl(ssd, true);
+}
+
 static void ssd_update_icon(struct woodland_ssd *ssd)
 {
     struct woodland_view *view = ssd->view;
+    int th = ssd_titlebar_height(view);
+    int icon_size = ssd_icon_size(th);
     const char *key = view->app_id ? view->app_id : (view->title ? view->title : "default");
-    if (ssd->title_icon && ssd->icon_key && strcmp(ssd->icon_key, key) == 0) {
+    if (ssd->title_icon && ssd->icon_key && strcmp(ssd->icon_key, key) == 0 &&
+        ssd->icon_serial == view->icon.serial && ssd->icon_size == icon_size) {
         return;
     }
     free(ssd->icon_key);
     ssd->icon_key = strdup(key);
+    ssd->icon_serial = view->icon.serial;
+    ssd->icon_size = icon_size;
 
-    int th = ssd_titlebar_height(view);
-    int icon_size = ssd_icon_size(th);
     struct wlr_buffer *icon_buf = woodland_ssd_get_icon_buffer(view, icon_size, ssd->scale);
     if (icon_buf) {
         if (ssd->title_icon) {
@@ -767,7 +847,7 @@ static void ssd_update_icon(struct woodland_ssd *ssd)
 
 void woodland_ssd_create(struct woodland_view *view)
 {
-    if (view->ssd) {
+    if (!view || view->ssd || !view->scene_tree) {
         return;
     }
     if (view->server && view->server->config && !view->server->config->ssd.enabled) {
@@ -790,15 +870,19 @@ void woodland_ssd_create(struct woodland_view *view)
     ssd_content_size(view, &w, &h);
     ssd->width = w;
     ssd->height = h;
-    ssd->active = false;
+    ssd->layout_w = w;
+    ssd->layout_h = h;
+    ssd->layout_override = false;
+    ssd->active = view->activated;
+    ssd->opacity = 1.0f;
     ssd->hover_part = WOODLAND_SSD_NONE;
     ssd->pressed_part = WOODLAND_SSD_NONE;
 
     /* 位置/尺寸都交给 ssd_layout() 统一设置，这里只建节点（1x1 占位） */
     float tc[4];
-    ssd_get_titlebar_color(view, false, tc);
+    ssd_get_titlebar_color(view, ssd->active, tc);
     float bc[4];
-    ssd_get_border_color(view, false, bc);
+    ssd_get_border_color(view, ssd->active, bc);
 #if WOODLAND_HAVE_EFFECTS
     /* frame 先建：在最底层，标题栏与内容会盖住它的挖空区 */
     ssd->frame = make_rect(ssd->tree, 0, 0, 1, 1, bc);
@@ -883,12 +967,14 @@ static void ssd_apply_state(struct woodland_ssd *ssd)
     }
     wlr_scene_node_set_enabled(&ssd->tree->node, true);
 
-    bool maximized = woodland_view_is_maximized(view);
+    /* none：没有可见边框（宽度已折成 0），节点关掉，只留命中测试的抓取区 */
+    bool show_border = !woodland_view_is_maximized(view) && !ssd_deco_none(view) &&
+                       ssd_border_width(view) > 0;
 #if WOODLAND_HAVE_EFFECTS
-    wlr_scene_node_set_enabled(&ssd->frame->node, !maximized);
+    wlr_scene_node_set_enabled(&ssd->frame->node, show_border);
 #else
     for (int i = 0; i < BORDER_COUNT; i++) {
-        wlr_scene_node_set_enabled(&ssd->border[i]->node, !maximized);
+        wlr_scene_node_set_enabled(&ssd->border[i]->node, show_border);
     }
 #endif
     /* 标题栏被客户端隐藏时，标题栏本体/按钮/图标/文字一起收掉——
@@ -922,6 +1008,10 @@ void woodland_ssd_update(struct woodland_view *view)
     ssd_content_size(view, &w, &h);
     ssd->width = w;
     ssd->height = h;
+    if (!ssd->layout_override) {
+        ssd->layout_w = w;
+        ssd->layout_h = h;
+    }
     float scale = ssd_view_scale(view);
     bool scale_changed = (ssd->scale != scale);
     ssd->scale = scale;
@@ -978,6 +1068,34 @@ void woodland_ssd_update(struct woodland_view *view)
     woodland_effect_update(view);
 }
 
+void woodland_ssd_update_geometry(struct woodland_view *view, int w, int h)
+{
+    struct woodland_ssd *ssd = view ? view->ssd : NULL;
+    if (!ssd) {
+        return;
+    }
+    if (w <= 0 || h <= 0) {
+        if (!ssd->layout_override) {
+            return;
+        }
+        ssd->layout_override = false;
+        ssd->layout_w = ssd->width;
+        ssd->layout_h = ssd->height;
+        ssd_layout_impl(ssd, true);
+        ssd_apply_state(ssd);
+        return;
+    }
+    /*
+     * 只写 layout_w/layout_h（不碰逻辑真值 width/height），跳过 Pango 文字重排
+     * 以避免每帧重建 cairo buffer，并调 ssd_apply_state() 同步 buttons_hidden 显隐。
+     */
+    ssd->layout_override = true;
+    ssd->layout_w = w;
+    ssd->layout_h = h;
+    ssd_layout_impl(ssd, false);
+    ssd_apply_state(ssd);
+}
+
 /*
  * 装饰覆盖值变了：重排几何、刷新颜色、清掉可能指向已经消失的按钮的高亮。
  *
@@ -1008,6 +1126,7 @@ void woodland_ssd_deco_changed(struct woodland_view *view)
     ssd->pressed_part = WOODLAND_SSD_NONE;
     woodland_ssd_update(view); /* layout + apply_state + set_active */
     ssd_update_buttons(ssd);
+    woodland_view_sync_bounds(view);
 }
 
 void woodland_ssd_set_active(struct woodland_view *view, bool active)
@@ -1019,23 +1138,31 @@ void woodland_ssd_set_active(struct woodland_view *view, bool active)
     }
     bool changed = (ssd->active != active);
     ssd->active = active;
-    float tc[4];
-    ssd_get_titlebar_color(view, active, tc);
-    wlr_scene_rect_set_color(ssd->titlebar, tc);
-    float bc[4];
-    ssd_get_border_color(view, active, bc);
-#if WOODLAND_HAVE_EFFECTS
-    wlr_scene_rect_set_color(ssd->frame, bc);
-#else
-    for (int i = 0; i < BORDER_COUNT; i++) {
-        wlr_scene_rect_set_color(ssd->border[i], bc);
-    }
-#endif
+    ssd_apply_frame_colors(ssd);
     /* 激活态改变时，刷新标题栏排版及文本前景色 */
     if (changed) {
         ssd_layout(ssd);
         woodland_effect_update(view);
     }
+}
+
+void woodland_ssd_set_opacity(struct woodland_view *view, float opacity)
+{
+    struct woodland_ssd *ssd = view ? view->ssd : NULL;
+    if (!ssd) {
+        return;
+    }
+    if (!(opacity > 0.0f)) {
+        opacity = 0.0f;
+    } else if (opacity > 1.0f) {
+        opacity = 1.0f;
+    }
+    if (ssd->opacity == opacity) {
+        return;
+    }
+    ssd->opacity = opacity;
+    ssd_apply_frame_colors(ssd);
+    ssd_apply_button_bg_colors(ssd);
 }
 
 void woodland_ssd_set_hover(struct woodland_view *view, enum woodland_ssd_part part)
@@ -1062,7 +1189,7 @@ void woodland_ssd_set_pressed(struct woodland_view *view, enum woodland_ssd_part
 static enum woodland_ssd_part ssd_hit_relative(struct woodland_ssd *ssd, double rx, double ry,
                                                uint32_t *edges)
 {
-    int w = ssd->width;
+    int w = ssd->layout_w;
     int th = ssd_titlebar_height(ssd->view);
 
     /* 标题栏（含按钮） */
@@ -1167,7 +1294,7 @@ float woodland_ssd_get_scale(const struct woodland_view *view)
 
 bool woodland_ssd_titlebar_visible(const struct woodland_view *view)
 {
-    if (!view || view->deco_csd || woodland_view_is_fullscreen(view)) {
+    if (!view || woodland_view_uses_csd(view) || woodland_view_is_fullscreen(view)) {
         return false;
     }
     /* 平铺成员不画 SSD，与 margins 同一口径（圆角按它分上下沿） */

@@ -546,7 +546,10 @@ static void check_special_trees(struct woodland_server *server,
             if (!above_snap) {
                 continue;
             }
-            bool must_be_below = (server->popup_tree && node == &server->popup_tree->node);
+            bool must_be_below =
+                (server->popup_tree && node == &server->popup_tree->node) ||
+                (server->xwayland_unmanaged_tree &&
+                 node == &server->xwayland_unmanaged_tree->node);
             struct woodland_output *output;
             wl_list_for_each(output, &server->outputs, link) {
                 for (int i = 0; i < 4; i++) {
@@ -558,9 +561,57 @@ static void check_special_trees(struct woodland_server *server,
             if (must_be_below) {
                 check->ok = false;
                 set_text(check->actual, sizeof(check->actual),
-                         "popup or a layer tree sits above snap_mask/privileged_overlay "
+                         "popup, unmanaged tree, or a layer tree sits above "
+                         "snap_mask/privileged_overlay "
                          "(output hotplug raised layer trees above the special trees)");
                 return;
+            }
+        }
+    }
+    if (server->scene && server->xwayland_unmanaged_tree) {
+        struct wlr_scene_node *unmanaged = &server->xwayland_unmanaged_tree->node;
+        struct wlr_scene_node *node;
+        bool seen_unmanaged = false;
+        bool seen_overlay = false;
+        bool seen_popup = false;
+        wl_list_for_each(node, &server->scene->tree.children, link) {
+            if (node == unmanaged) {
+                if (seen_overlay) {
+                    check->ok = false;
+                    set_text(check->actual, sizeof(check->actual),
+                             "xwayland_unmanaged_tree sits above an overlay layer tree");
+                    return;
+                }
+                if (seen_popup) {
+                    check->ok = false;
+                    set_text(check->actual, sizeof(check->actual),
+                             "xwayland_unmanaged_tree sits above popup_tree");
+                    return;
+                }
+                seen_unmanaged = true;
+                continue;
+            }
+            if (server->popup_tree && node == &server->popup_tree->node) {
+                seen_popup = true;
+                continue;
+            }
+            struct woodland_output *output;
+            wl_list_for_each(output, &server->outputs, link) {
+                if (output->layer_tree[3] && node == &output->layer_tree[3]->node) {
+                    seen_overlay = true;
+                }
+                if (!seen_unmanaged) {
+                    continue;
+                }
+                for (int i = 0; i < 3; i++) {
+                    if (output->layer_tree[i] && node == &output->layer_tree[i]->node) {
+                        check->ok = false;
+                        set_text(check->actual, sizeof(check->actual),
+                                 "a background/bottom/top layer tree sits above "
+                                 "xwayland_unmanaged_tree");
+                        return;
+                    }
+                }
             }
         }
     }

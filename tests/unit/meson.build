@@ -263,6 +263,24 @@ test_ime = executable('test_ime', test_ime_srcs,
   link_with: [ime_lib, seat_lib, session_lock_lib, cursor_lib, output_lib, shell_lib, workspace_lib, layer_lib, ssd_lib, effect_lib, protocol_lib, util_lib])
 test('ime', test_ime, suite: ['unit', 'quick'])
 
+if wayland_client_dep.found() and wayland_scanner.found()
+  vp_xml = meson.project_source_root() + '/subprojects/wlroots/protocol/wlr-virtual-pointer-unstable-v1.xml'
+  test_vp_srcs = [
+    'test_virtual_pointer.c',
+    custom_target('wlr-virtual-pointer-unstable-v1-client-header',
+      output: 'wlr-virtual-pointer-unstable-v1-client-protocol.h',
+      command: [wayland_scanner, 'client-header', vp_xml, '@OUTPUT@']),
+    custom_target('wlr-virtual-pointer-unstable-v1-client-code',
+      output: 'wlr-virtual-pointer-unstable-v1-protocol.c',
+      command: [wayland_scanner, 'private-code', vp_xml, '@OUTPUT@']),
+  ]
+  test_virtual_pointer = executable('test_virtual_pointer', test_vp_srcs,
+    dependencies: [scene_deps, wayland_server, wayland_client_dep],
+    include_directories: woodland_inc,
+    link_with: [seat_lib, cursor_lib, output_lib, shell_lib, workspace_lib, layer_lib, ssd_lib, effect_lib, protocol_lib, ime_lib, session_lock_lib, util_lib])
+  test('virtual_pointer', test_virtual_pointer, suite: ['unit', 'quick'])
+endif
+
 if wayland_client_dep.found() and wayland_scanner.found() and wp_datadir != ''
   session_lock_xml = wp_datadir / 'staging' / 'ext-session-lock' / 'ext-session-lock-v1.xml'
   if fs.exists(session_lock_xml)
@@ -337,6 +355,46 @@ if wayland_client_dep.found() and wayland_scanner.found() and wp_datadir != ''
       include_directories: woodland_inc,
       link_with: [protocol_lib, shell_lib, layer_lib, output_lib, cursor_lib, seat_lib, ime_lib, ssd_lib, effect_lib, workspace_lib, session_lock_lib, capture_lib, util_lib, config_lib, trace_lib, dnd_lib] + xwayland_libs)
     test('popup', test_popup, suite: ['unit', 'quick'])
+
+    test_xdg_shell_srcs = ['test_xdg_shell.c']
+    test_xdg_shell_srcs += custom_target('test-xdg-shell-client-header',
+      output: 'test-xdg-shell-client-protocol.h',
+      command: [wayland_scanner, 'client-header', xdg_shell_xml, '@OUTPUT@'])
+    test_xdg_shell_srcs += custom_target('test-xdg-shell-client-code',
+      output: 'test-xdg-shell-protocol.c',
+      command: [wayland_scanner, 'private-code', xdg_shell_xml, '@OUTPUT@'])
+
+    xdg_deco_xml = wp_datadir / 'unstable' / 'xdg-decoration' / 'xdg-decoration-unstable-v1.xml'
+    layer_shell_xml = meson.project_source_root() / 'protocols' / 'tests' / 'wlr-layer-shell-unstable-v1.xml'
+    if fs.exists(xdg_deco_xml) and fs.exists(layer_shell_xml)
+      test_xdg_shell_srcs += custom_target('test-xdg-deco-client-header',
+        output: 'test-xdg-deco-client-protocol.h',
+        command: [wayland_scanner, 'client-header', xdg_deco_xml, '@OUTPUT@'])
+      test_xdg_shell_srcs += custom_target('test-xdg-deco-client-code',
+        output: 'test-xdg-deco-protocol.c',
+        command: [wayland_scanner, 'private-code', xdg_deco_xml, '@OUTPUT@'])
+      test_xdg_shell_srcs += custom_target('test-xdg-layer-shell-client-header',
+        output: 'test-xdg-layer-shell-client-protocol.h',
+        command: [wayland_scanner, 'client-header', layer_shell_xml, '@OUTPUT@'])
+      test_xdg_shell_srcs += custom_target('test-xdg-layer-shell-client-code',
+        output: 'test-xdg-layer-shell-protocol.c',
+        command: [wayland_scanner, 'private-code', layer_shell_xml, '@OUTPUT@'])
+      system_bell_xml = wp_datadir / 'staging' / 'xdg-system-bell' / 'xdg-system-bell-v1.xml'
+      if fs.exists(system_bell_xml)
+        test_xdg_shell_srcs += custom_target('test-xdg-system-bell-client-header',
+          output: 'test-xdg-system-bell-client-protocol.h',
+          command: [wayland_scanner, 'client-header', system_bell_xml, '@OUTPUT@'])
+        test_xdg_shell_srcs += custom_target('test-xdg-system-bell-client-code',
+          output: 'test-xdg-system-bell-protocol.c',
+          command: [wayland_scanner, 'private-code', system_bell_xml, '@OUTPUT@'])
+      endif
+
+      test_xdg_shell = executable('test_xdg_shell', test_xdg_shell_srcs,
+        dependencies: [scene_deps, wayland_server, wayland_client_dep, xkbcommon, cairo, pangocairo],
+        include_directories: woodland_inc,
+        link_with: [protocol_lib, shell_lib, layer_lib, output_lib, cursor_lib, seat_lib, ime_lib, ssd_lib, effect_lib, workspace_lib, session_lock_lib, capture_lib, util_lib, config_lib, trace_lib, dnd_lib] + xwayland_libs)
+      test('xdg_shell', test_xdg_shell, suite: ['unit', 'quick'])
+    endif
 
     remote_subsurface_xml = meson.project_source_root() / 'protocols' / 'treeland' / 'treeland-remote-subsurface-unstable-v1.xml'
     if fs.exists(remote_subsurface_xml)
@@ -460,3 +518,77 @@ test_animation = executable('test_animation', 'test_animation.c',
   include_directories: woodland_inc,
   link_with: [anim_lib, config_lib, util_lib, trace_lib, output_lib, cursor_lib, shell_lib, seat_lib, session_lock_lib, ime_lib, workspace_lib, layer_lib, ssd_lib, effect_lib, capture_lib, ipc_lib, protocol_lib, magnifier_lib])
 test('animation', test_animation, suite: ['unit', 'quick'])
+
+# xdg_toplevel_icon_manager_v1：优先/回退策略、像素格式转换、缩放、缓存隔离与真实客户端协议闭环
+test_toplevel_icon_srcs = ['test_toplevel_icon.c']
+test_toplevel_icon_deps = [scene_deps, wayland_server, cairo, xkbcommon]
+test_toplevel_icon_c_args = []
+if wayland_client_dep.found() and wayland_scanner.found() and wp_datadir != ''
+  ti_xml = wp_datadir / 'staging' / 'xdg-toplevel-icon' / 'xdg-toplevel-icon-v1.xml'
+  ti_xdg_xml = wp_datadir / 'stable' / 'xdg-shell' / 'xdg-shell.xml'
+  if fs.exists(ti_xml) and fs.exists(ti_xdg_xml)
+    test_toplevel_icon_srcs += custom_target('test-toplevel-icon-client-header',
+      input: ti_xml,
+      output: 'xdg-toplevel-icon-v1-client-protocol.h',
+      command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+    test_toplevel_icon_srcs += custom_target('test-toplevel-icon-client-code',
+      input: ti_xml,
+      output: 'xdg-toplevel-icon-v1-protocol.c',
+      command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+    test_toplevel_icon_srcs += custom_target('test-toplevel-icon-xdg-shell-client-header',
+      input: ti_xdg_xml,
+      output: 'test-toplevel-icon-xdg-shell-client-protocol.h',
+      command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+    test_toplevel_icon_srcs += custom_target('test-toplevel-icon-xdg-shell-client-code',
+      input: ti_xdg_xml,
+      output: 'test-toplevel-icon-xdg-shell-protocol.c',
+      command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+    test_toplevel_icon_deps += [wayland_client_dep]
+    test_toplevel_icon_c_args += ['-DTEST_HAS_TOPLEVEL_ICON_CLIENT']
+  endif
+endif
+test_toplevel_icon = executable('test_toplevel_icon', test_toplevel_icon_srcs,
+  c_args: test_toplevel_icon_c_args,
+  dependencies: test_toplevel_icon_deps,
+  include_directories: woodland_inc,
+  link_with: [protocol_lib, shell_lib, layer_lib, output_lib, cursor_lib, seat_lib, ime_lib,
+              ssd_lib, effect_lib, workspace_lib, session_lock_lib, capture_lib, util_lib,
+              config_lib, trace_lib, dnd_lib] + xwayland_libs)
+test('toplevel_icon', test_toplevel_icon, suite: ['unit', 'quick'])
+
+# zxdg_exporter_v2 / zxdg_importer_v2：跨客户端 transient 父子映射、工作区跟随、Z 序与销毁解绑
+test_xdg_foreign_srcs = ['test_xdg_foreign.c']
+test_xdg_foreign_deps = [scene_deps, wayland_server, xkbcommon]
+test_xdg_foreign_c_args = []
+if wayland_client_dep.found() and wayland_scanner.found() and wp_datadir != ''
+  xf_xml = wp_datadir / 'unstable' / 'xdg-foreign' / 'xdg-foreign-unstable-v2.xml'
+  xf_xdg_xml = wp_datadir / 'stable' / 'xdg-shell' / 'xdg-shell.xml'
+  if fs.exists(xf_xml) and fs.exists(xf_xdg_xml)
+    test_xdg_foreign_srcs += custom_target('test-xdg-foreign-v2-client-header',
+      input: xf_xml,
+      output: 'test-xdg-foreign-v2-client-protocol.h',
+      command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+    test_xdg_foreign_srcs += custom_target('test-xdg-foreign-v2-client-code',
+      input: xf_xml,
+      output: 'test-xdg-foreign-v2-protocol.c',
+      command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+    test_xdg_foreign_srcs += custom_target('test-xdg-foreign-xdg-shell-client-header',
+      input: xf_xdg_xml,
+      output: 'test-xdg-foreign-xdg-shell-client-protocol.h',
+      command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+    test_xdg_foreign_srcs += custom_target('test-xdg-foreign-xdg-shell-client-code',
+      input: xf_xdg_xml,
+      output: 'test-xdg-foreign-xdg-shell-protocol.c',
+      command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+    test_xdg_foreign_deps += [wayland_client_dep]
+    test_xdg_foreign_c_args += ['-DTEST_HAS_XDG_FOREIGN_CLIENT']
+  endif
+endif
+test_xdg_foreign = executable('test_xdg_foreign', test_xdg_foreign_srcs,
+  c_args: test_xdg_foreign_c_args,
+  dependencies: test_xdg_foreign_deps,
+  include_directories: woodland_inc,
+  link_with: [protocol_lib, shell_lib, layer_lib, output_lib, cursor_lib, seat_lib, ime_lib,
+              ssd_lib, effect_lib, workspace_lib, session_lock_lib, capture_lib, util_lib,
+              config_lib, trace_lib, dnd_lib] + xwayland_libs)
+test('xdg_foreign', test_xdg_foreign, suite: ['unit', 'quick'])

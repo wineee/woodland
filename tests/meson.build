@@ -638,6 +638,19 @@ if get_option('test').enabled()
            is_parallel: false,
            timeout: 90)
 
+      # GPU reset 恢复骨架：wctl gpu_reset 模拟 lost（连发两次验合并），
+      # headless 软件渲染下断言 recoveries 计数与合成器存活；带
+      # wltop/simple_ssd 时再验窗口捕获源跨恢复复用（恢复前后各抓一次）
+      test('smoke-gpu-reset',
+           find_program('sh'),
+           args: [meson.current_source_dir() / 'smoke' / 'run_gpu_reset_smoke.sh',
+                  woodland_bin.full_path(),
+                  wctl_bin.full_path(),
+                  wltop_path] + capture_client_args,
+           suite: ['smoke', 'quick'],
+           is_parallel: false,
+           timeout: 60)
+
       # xdg-toplevel-tag：tag 特判的整条链（专用场景树归属、z 序、焦点回落）。
       # 探针在 map **之后**设/清 tag——这正是"tag 晚于 first_map 到达"的路径，
       # 也是规则重求值与 set_tag 收敛逻辑唯一能被真实客户端走到的入口。
@@ -678,6 +691,53 @@ if get_option('test').enabled()
                   wctl_bin.full_path(),
                   tag_probe_path,
                   tag_dde_path],
+           suite: ['smoke', 'quick'],
+           is_parallel: false,
+           timeout: 90)
+
+      # xdg-toplevel-icon-v1：preferred sizes + 客户端像素图标渲染到 SSD 标题栏 + 清除回退。
+      icon_probe_path = ''
+      icon_xml = wp_datadir / 'staging' / 'xdg-toplevel-icon' / 'xdg-toplevel-icon-v1.xml'
+      icon_xdg_xml = wp_datadir / 'stable' / 'xdg-shell' / 'xdg-shell.xml'
+      icon_deco_xml = wp_datadir / 'unstable' / 'xdg-decoration' / 'xdg-decoration-unstable-v1.xml'
+      if fs.exists(icon_xml) and fs.exists(icon_xdg_xml) and fs.exists(icon_deco_xml)
+        icon_probe_srcs = [
+          'smoke/icon_probe.c',
+          custom_target('icon-probe-xdg-shell-header',
+            input: icon_xdg_xml,
+            output: 'icon-probe-xdg-shell-client-protocol.h',
+            command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@']),
+          custom_target('icon-probe-xdg-shell-code',
+            input: icon_xdg_xml,
+            output: 'icon-probe-xdg-shell-protocol.c',
+            command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@']),
+          custom_target('icon-probe-deco-header',
+            input: icon_deco_xml,
+            output: 'icon-probe-xdg-decoration-unstable-v1-client-protocol.h',
+            command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@']),
+          custom_target('icon-probe-deco-code',
+            input: icon_deco_xml,
+            output: 'icon-probe-xdg-decoration-unstable-v1-protocol.c',
+            command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@']),
+          custom_target('icon-probe-icon-header',
+            input: icon_xml,
+            output: 'icon-probe-xdg-toplevel-icon-v1-client-protocol.h',
+            command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@']),
+          custom_target('icon-probe-icon-code',
+            input: icon_xml,
+            output: 'icon-probe-xdg-toplevel-icon-v1-protocol.c',
+            command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@']),
+        ]
+        icon_probe_bin = executable('icon_probe', icon_probe_srcs,
+                                    dependencies: [wayland_client_dep])
+        icon_probe_path = icon_probe_bin.full_path()
+      endif
+      test('smoke-icon',
+           find_program('sh'),
+           args: [meson.current_source_dir() / 'smoke' / 'run_icon_smoke.sh',
+                  woodland_bin.full_path(),
+                  wctl_bin.full_path(),
+                  icon_probe_path],
            suite: ['smoke', 'quick'],
            is_parallel: false,
            timeout: 90)
@@ -825,8 +885,20 @@ if get_option('test').enabled()
   test('smoke-capture',
        find_program('sh'),
        args: [meson.current_source_dir() / 'smoke' / 'run_capture_smoke.sh',
+              '--basic',
               woodland_bin.full_path(),
               wltop_path] + capture_client_args,
+       suite: ['smoke'],
+       is_parallel: false,
+       timeout: 60)
+
+  test('smoke-capture-isolation',
+       find_program('sh'),
+       args: [meson.current_source_dir() / 'smoke' / 'run_capture_smoke.sh',
+              '--isolation',
+              woodland_bin.full_path(),
+              wltop_path,
+              wctl_bin.full_path()] + capture_client_args,
        suite: ['smoke'],
        is_parallel: false,
        timeout: 60)

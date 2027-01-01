@@ -503,6 +503,7 @@ static void handle_new_output(struct wl_listener *listener, void *data)
 
     /* ---- 4. 入链 + 布局 + 提交 + 广播 ---- */
     wl_list_insert(&server->outputs, &output->link);
+    woodland_server_place_xwayland_unmanaged_tree(server);
 
     /* uuid 在入链后、广播前赋：协议层查 uuid 时输出必须已在链上 */
     woodland_output_uuid_assign(output);
@@ -573,6 +574,89 @@ err_listeners:
     wl_list_remove(&output->commit.link);
     wl_list_remove(&output->destroy.link);
     free(output);
+}
+
+bool woodland_output_reinit_render(struct woodland_server *server,
+                                   struct wlr_allocator *allocator,
+                                   struct wlr_renderer *renderer)
+{
+    if (!server || !allocator || !renderer || !server->outputs.next) {
+        return false;
+    }
+    /*
+     * 禁用中的输出也要重绑：它仍在 server->outputs 里，wlr_output
+     * 内部的 renderer/swapchain 状态还指着旧的一对，重新启用时
+     * 第一帧就会踩到已销毁的 renderer（kywc 同此处理）。
+     * 恢复在 idle 里跑、与 frame 回调不重叠，热插拔的新输出在
+     * handle_new_output 里读的是 server->renderer 当前值——切换
+     * 前后接入的输出分别绑旧/新一对，但切换瞬间 server 指针已
+     * 更新且本函数遍历的是当下链表，不会漏掉中途接入者之外的。
+     */
+    struct woodland_output *output;
+    wl_list_for_each(output, &server->outputs, link) {
+        if (!output->wlr_output) {
+            continue;
+        }
+        if (!wlr_output_init_render(output->wlr_output, allocator, renderer)) {
+            wlr_log(WLR_ERROR, "failed to re-init render for output %s",
+                    output->wlr_output->name);
+            return false;
+        }
+    }
+    /*
+     * scene 里还有不在 server->outputs 的私有输出：窗口捕获源
+     * （create_with_scene_node）为每个源建一个 wlr_output 并绑创建时的
+     * allocator/renderer，源缓存在 view 上跨截图复用。只重绑真实输出
+     * 的话，恢复销毁旧的一对后下一次抓同一窗口会踩已释放的 renderer。
+     * 把 scene 的全部 scene_output 过一遍，跳过已重绑的真实输出，
+     * 其余（捕获私有输出）一并换绑；init_render 会销毁旧 swapchain，
+     * 下一帧捕获时按新 allocator 重建并经 constraints_update 刷新
+     * 广告的格式，活跃 session 不需要失效重建。回滚路径同样走这里，
+     * 换回旧的一对，语义对称。
+     */
+    if (server->scene && server->scene->outputs.next) {
+        struct wlr_scene_output *scene_output;
+        wl_list_for_each(scene_output, &server->scene->outputs, link) {
+            struct wlr_output *wlr_output = scene_output->output;
+            if (!wlr_output) {
+                continue;
+            }
+            bool managed = false;
+            wl_list_for_each(output, &server->outputs, link) {
+                if (output->wlr_output == wlr_output) {
+                    managed = true;
+                    break;
+                }
+            }
+            if (managed) {
+                continue;
+            }
+            if (!wlr_output_init_render(wlr_output, allocator, renderer)) {
+                wlr_log(WLR_ERROR, "failed to re-init render for capture output %s",
+                        wlr_output->name);
+                return false;
+            }
+            /*
+             * swapchain 已换，旧 damage 不可信：全量标脏让活跃捕获
+             * session 尽快拿到新 renderer 渲的帧。必须走 output 的
+             * damage 事件而不是直接加 damage_ring——捕获源的帧回调
+             * 只看 scene_output->pending_commit_damage 是否非空，
+             * damage_ring 不填充它，静止窗口的 session 会一直等不到
+             * 恢复后的第一帧。damage 事件经 scene 的监听同时填充
+             * 两处并排帧。
+             */
+            pixman_region32_t damage;
+            pixman_region32_init_rect(&damage, 0, 0,
+                                      wlr_output->width, wlr_output->height);
+            struct wlr_output_event_damage event = {
+                .output = wlr_output,
+                .damage = &damage,
+            };
+            wl_signal_emit_mutable(&wlr_output->events.damage, &event);
+            pixman_region32_fini(&damage);
+        }
+    }
+    return true;
 }
 
 bool woodland_output_init(struct woodland_server *server)

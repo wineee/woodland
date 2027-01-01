@@ -14,6 +14,7 @@
 #include "view_anim.h" /* struct woodland_view_anim（按值内嵌） */
 #include "effect.h" /* struct woodland_effect_state（按值内嵌） */
 #include "focus.h"
+#include "icon.h" /* struct woodland_view_icon（按值内嵌） */
 #include "placement.h"
 #include "ssd.h" /* struct woodland_ssd_overrides（按值内嵌，必须完整定义） */
 #include "view_state.h"
@@ -26,6 +27,7 @@ struct woodland_ssd;
 struct woodland_ssd_margins;
 struct wlr_surface;
 struct wlr_output;
+struct wlr_scene;
 struct wlr_scene_surface;
 struct wlr_xwayland_surface;
 struct wlr_ext_foreign_toplevel_handle_v1;
@@ -131,6 +133,7 @@ struct woodland_view {
     struct wlr_scene_tree *root_tree;
     struct wlr_scene_tree *scene_tree;
     struct woodland_view *parent; // 父视图（transient 对话框）
+    struct wl_list popups;        // 直接子 popup（struct woodland_popup.link，shell.c 维护）
 
     /* ---- 1. Lifecycle State（由 shell.c 统一维护）---- */
     bool mapped;
@@ -163,6 +166,7 @@ struct woodland_view {
     bool always_on_top;
     char *title;
     char *app_id;
+    struct woodland_view_icon icon;
     /*
      * xdg-toplevel-tag 的原始 tag 字符串（客户端自报）。只用于 wctl 显示与
      * 规则匹配；行为一律走下面的 tag_kind。
@@ -198,6 +202,7 @@ struct woodland_view {
     struct woodland_dde_shell_state dde_shell;
     bool deco_csd;                               // 客户端请求 CSD（map 后不建 SSD）
     bool deco_registered;                        // 是否已注册 zxdg_decoration listener
+    bool deco_pending_reset;                     // zxdg_decoration 销毁后等待下次 commit 退回 CSD
     struct wlr_xdg_toplevel_decoration_v1 *deco; // zxdg decoration 对象
     struct wl_listener deco_destroy;             // zxdg_decoration 销毁监听器
     struct wl_listener deco_request_mode;        // zxdg_decoration 模式请求监听器
@@ -212,18 +217,55 @@ struct woodland_view {
     uint32_t snapped_edges;
     uint32_t pending_snap_edges;
     struct wlr_box snap_saved_geometry;
+    /*
+     * 进入平铺布局前的浮动几何记忆（参考 umbriel FloatingGeometry）：
+     *   pos_frac_x/y         外框左上角相对工作区可用区的归一化比例（支持跨分辨率/换输出还原）
+     *   content_width/height 记住的内容尺寸（> 0 时配合新 SSD 边距还原外框）
+     *   has_pos              是否记下了浮动位置（平铺内新建的窗口为 false）
+     *   has_size             是否记下了浮动/自然内容尺寸
+     *
+     * 平铺布局之间互切（master ↔ scrolling ↔ monocle）不覆盖已有快照；
+     * 与 presentation.restore_geometry（最大化/全屏）相互独立。
+     */
+    struct {
+        double pos_frac_x;
+        double pos_frac_y;
+        int content_width;
+        int content_height;
+        struct wlr_box pending_tiled_box;
+        bool has_pos;
+        bool has_size;
+        bool pending_restore;
+    } layout_float_restore;
     /* 所属输出位掩码（labwc 同款差量闸门，只有跨屏才触发 view_changed 与 enter/leave） */
     uint64_t outputs;
     bool outputs_initialized;
+    /* 已下发给客户端的 xdg_toplevel.configure_bounds 缓存，避免重复 schedule_configure */
+    int32_t bounds_w;
+    int32_t bounds_h;
+    bool bounds_configured;
+    /* 上次 commit 时已同步过输出归属的 xdg 几何，避免稳态帧重复计算输出交集 */
+    struct wlr_box last_committed_geometry;
     struct wlr_foreign_toplevel_handle_v1 *toplevel_handle;
     /* ext-foreign-toplevel-list-v1 的句柄（截图/任务栏客户端用） */
     struct wlr_ext_foreign_toplevel_handle_v1 *ext_toplevel_handle;
     struct wl_listener ext_handle_destroy;
-    /* 按窗口取源时惰性创建的捕获源，绑定 view->scene_tree */
+    /* 按窗口取源时惰性创建的独立捕获场景与捕获源，只挂窗口客户端 surface，
+     * 与主 server->scene 隔离（避免录到上层遮挡窗口、壁纸或因最小化/切工作区禁用断帧）。 */
+    struct wl_list capture_link; /* server->capture_views（独立于 mapped 状态） */
+    struct wlr_scene *capture_scene;
+    struct wlr_scene_tree *capture_tree;
+    struct wl_listener capture_tree_destroy;
+    struct wlr_scene_surface *capture_surface;
+    struct wl_listener capture_surface_destroy;
+    struct wl_listener capture_surface_commit;
     struct wlr_ext_image_capture_source_v1 *capture_source;
     struct wl_listener capture_source_destroy;
+    /* 当前正在录制本窗口的 ext-image-copy-capture 会话数（>0 时豁免 xdg_toplevel.suspended） */
+    uint32_t active_capture_count;
     struct wl_listener map;
     struct wl_listener unmap;
+    struct wl_listener pre_unmap; /* xdg：先于 wlroots 关掉内容节点，给关闭淡出拍快照 */
     struct wl_listener commit;
     struct wl_listener destroy;
     struct wl_listener request_move;
@@ -248,6 +290,7 @@ struct woodland_view {
     struct wl_listener request_activate;
     struct wl_listener request_close;
     struct wl_listener set_class;
+    struct wl_listener set_role; /* WM_WINDOW_ROLE，晚到属性，见 xwl_set_role */
     struct wl_listener set_geometry;
     struct wl_listener set_override_redirect;
     struct wl_listener set_window_type;
@@ -255,6 +298,12 @@ struct woodland_view {
     struct wl_listener set_decorations;
     struct wl_listener focus_in;
     struct wl_listener grab_focus;
+    /* Xwayland 缩放切换期间暂存旧 buffer 的保持逻辑尺寸，避免新 buffer 到达前按新 scale 闪缩 */
+    bool xwl_scale_pending;
+    int xwl_scale_old_x_w;
+    int xwl_scale_old_x_h;
+    int xwl_scale_hold_dst_w;
+    int xwl_scale_hold_dst_h;
 };
 
 /* ==================== 双后端访问器 ==================== */
@@ -416,11 +465,38 @@ void woodland_view_sync_visuals(struct woodland_view *view);
  */
 void woodland_view_sync_layout_decoration(struct woodland_view *view);
 /**
+ * 综合客户端装饰请求（deco_csd）与窗口规则（policy.decoration）判定当前是否按 CSD 处理。
+ * 不改写 deco_csd，避免把规则意图伪造成客户端请求。
+ */
+static inline bool woodland_view_uses_csd(const struct woodland_view *view)
+{
+    if (!view) {
+        return false;
+    }
+    switch (view->policy.decoration) {
+    case WOODLAND_RULE_DECO_CLIENT:
+        return true;
+    case WOODLAND_RULE_DECO_SERVER:
+    case WOODLAND_RULE_DECO_NONE:
+        /*
+         * 客户端未请求 CSD（!deco_csd）或支持 zxdg-decoration 协商（view->deco）时，
+         * 合成器可采用 SERVER_SIDE（none 在 ssd.c 里把标题栏与边框折成 0，保留隐形
+         * resize 抓取区）；纯 CSD 客户端（无 view->deco）无法协商取消自绘标题栏，
+         * 仍按 CSD 处理，避免叠出双标题栏。
+         */
+        return view->deco_csd && !view->deco;
+    case WOODLAND_RULE_DECO_UNSET:
+    default:
+        return view->deco_csd;
+    }
+}
+/**
  * 实际回给客户端的 xdg-decoration 模式。
  *
  * 与策略位 deco_csd 不是一回事：平铺成员一律回 SERVER_SIDE（让客户端撤掉
- * 自绘标题栏），此时合成器自己并不画 SSD。诊断"客户端为什么还在画标题栏"
- * 要看这个值，而不是 csd。
+ * 自绘标题栏），此时合成器自己并不画 SSD；非平铺窗口同时考虑规则覆盖
+ * （policy.decoration，见 woodland_view_uses_csd()）。诊断"客户端为什么还在
+ * 画标题栏"要看这个值，而不是 csd。
  */
 enum wlr_xdg_toplevel_decoration_v1_mode
 woodland_view_decoration_mode(const struct woodland_view *view);
@@ -504,6 +580,16 @@ static inline bool woodland_view_tag_is_special(const struct woodland_view *view
 /** 更新标题/应用标识（内部拷一份，不接管入参所有权）。 */
 void woodland_view_set_title(struct woodland_view *view, const char *title);
 void woodland_view_set_app_id(struct woodland_view *view, const char *app_id);
+/** 暂存客户端图标到 pending 态（xdg_toplevel_icon_v1 双缓冲，待 surface commit 生效）。 */
+void woodland_view_set_pending_icon(struct woodland_view *view, const char *name,
+                                    const struct woodland_icon_buffer_input *buffers,
+                                    size_t buffer_count);
+/** 提交视图的 pending 客户端图标并在变更时刷新 SSD。 */
+void woodland_view_commit_icon(struct woodland_view *view);
+/** 设置客户端图标（内部拷贝像素数据与名称，不接管入参所有权）。 */
+void woodland_view_set_icon(struct woodland_view *view, const char *name,
+                            const struct woodland_icon_buffer_input *buffers,
+                            size_t buffer_count);
 /** 记录 xdg-toplevel-tag（内部拷一份）。传 NULL 清空。会更新 tag_kind 并广播。 */
 void woodland_view_set_tag(struct woodland_view *view, const char *tag);
 
@@ -512,6 +598,25 @@ void woodland_view_set_parent(struct woodland_view *view, struct woodland_view *
 
 /** 更新窗口在 foreign-toplevel 中的所属显示器（触发 output_enter/output_leave）。 */
 void woodland_view_update_outputs(struct woodland_view *view);
+
+/** 计算视图当前是否应向 xdg_toplevel 下发 suspended 状态。 */
+bool woodland_view_should_suspend(const struct woodland_view *view);
+/** 按当前可见性差量同步单个视图的 xdg_toplevel suspended 状态。 */
+void woodland_view_sync_suspended(struct woodland_view *view);
+/** 同步所有已映射视图的 xdg_toplevel suspended 状态（切工作区/锁屏/多任务开关时调用）。 */
+void woodland_shell_sync_suspended(struct woodland_server *server);
+/** 差量同步单个视图的 xdg_toplevel.configure_bounds（工作区/切屏/装饰变化时调用）。 */
+void woodland_view_sync_bounds(struct woodland_view *view);
+
+struct woodland_ssd_margins;
+/**
+ * SSD 边距变了（标题栏显隐、边框宽度）之后，把最大化/贴边窗口的外框重新贴回目标矩形。
+ *
+ * old_margins 是变化**之前**的边距。无变化、未 map、非最大化/贴边时是空操作。
+ * 协议层（treeland-decoration）不能 include shell 内部头，走这个公开入口。
+ */
+void woodland_view_refit_for_margin_change(struct woodland_view *view,
+                                           const struct woodland_ssd_margins *old_margins);
 
 /**
  * 视图此刻是否（部分）落在给定输出上。
@@ -530,6 +635,22 @@ void woodland_shell_finish(struct woodland_server *server);
  * 兼容嵌套 popup（子菜单）、layer-shell 派生 popup 及全屏状态。
  */
 void woodland_popup_unconstrain(struct wlr_xdg_popup *popup);
+
+/**
+ * reactive popup 的重新约束：父几何/输出/工作区变化后，按当前约束盒重算
+ * popup 几何；结果与已下发几何相同则不发 configure（避免无谓重绘）。
+ * 非 reactive popup 直接跳过。
+ */
+void woodland_popup_reconstrain_reactive(struct wlr_xdg_popup *popup);
+
+/** 对 parent 的全部直接子 popup 及其嵌套子 popup 做 reactive 重新约束。 */
+void woodland_popup_reconstrain_reactive_tree(struct wlr_xdg_surface *parent);
+
+/**
+ * 同步视图全部 popup 的场景容器位置（跟随视图移动），并对 reactive
+ * popup 做重新约束。视图几何/输出归属变化后调用。
+ */
+void woodland_view_sync_popups(struct woodland_view *view);
 
 /** 命中测试：返回 (lx,ly) 处的视图及其 surface 局部坐标。 */
 struct woodland_view *woodland_view_at(struct woodland_server *server, double lx, double ly,

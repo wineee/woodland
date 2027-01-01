@@ -19,6 +19,9 @@
 #include "config.h"
 #include "focus.h"
 #include "layout.h"
+#include "placement.h"
+#include "shell_internal.h"
+#include "ssd.h"
 #include "trace.h"
 #include "view.h"
 #include "woodland.h"
@@ -51,6 +54,7 @@ void woodland_rule_info_from_view(struct woodland_rule_view_info *info,
         const struct wlr_xwayland_surface *xs = view->xwayland_surface;
         info->x11_class = xs->class;
         info->x11_instance = xs->instance;
+        info->x11_role = xs->role; /* WM_WINDOW_ROLE，wlroots 已读取缓存在 xsurface 上 */
     }
 #endif
 
@@ -116,7 +120,8 @@ void woodland_rule_evaluate_view(struct woodland_view *view)
     }
     struct woodland_view_policy prev;
     rule_evaluate_only(view, &prev);
-    if (!view->server->rule_set.rules || view->server->rule_set.count == 0) {
+    if ((!view->server->rule_set.rules || view->server->rule_set.count == 0) &&
+        prev.matched_count == 0) {
         return;
     }
     /* 应用：只写"意图与事实不一致"的那些属性，避免无谓 configure / configure 风暴 */
@@ -138,6 +143,21 @@ void woodland_view_rules_reeval(struct woodland_view *view)
         return;
     }
 
+    bool was_maximized = woodland_view_is_maximized(view);
+    bool was_snapped = woodland_view_is_snapped(view) &&
+                       woodland_view_mode(view) == WOODLAND_VIEW_MODE_NORMAL;
+    struct woodland_ssd_margins old_margins = {0};
+    struct woodland_output *prev_output = NULL;
+    if (was_maximized || was_snapped) {
+        woodland_ssd_get_margins(view, &old_margins);
+        prev_output = woodland_output_for_view(view);
+    }
+
+    struct woodland_layout_member *prev_member =
+        view->workspace ? woodland_layout_member_of(&view->workspace->layout, view) : NULL;
+    bool was_tiled = (prev_member != NULL);
+    struct wlr_box prev_target = was_tiled ? prev_member->target : (struct wlr_box){0};
+
     woodland_rule_evaluate_view(view);
 
     /*
@@ -145,13 +165,35 @@ void woodland_view_rules_reeval(struct woodland_view *view)
      *   - 变得不可聚焦且持有焦点 → 回落，否则键盘输入全部丢失；
      *     判据用 server->focused_view，woodland_focus_current() 对不可聚焦窗口
      *     恒返回 NULL，恰好看不到要处理的对象；
-     *   - 从平铺变浮动（或反之）→ 成员表与几何变了，要重排。
+     *   - 从平铺变浮动（或反之）→ 成员表与几何变了，要重排，并在进出平铺时
+     *     保存/恢复浮动几何。
      */
     if (view->server->focused_view == view && !woodland_view_focusable(view)) {
         woodland_focus_fallback(view->server);
     }
-    if (view->workspace) {
+    if (!was_tiled && view->workspace &&
+        woodland_layout_view_wants_tiling(view, view->workspace)) {
+        woodland_layout_remember_float(view, &view->workspace->layout);
+    }
+    if (view->workspace && view->workspace->layout.ops) {
         woodland_workspace_layout_arrange(view->workspace);
+    } else {
+        woodland_view_sync_layout_decoration(view);
+    }
+    if (was_tiled && view->workspace && !woodland_layout_view_is_tiled(view)) {
+        woodland_layout_restore_floating_view(view, &view->workspace->layout,
+                                              &prev_target);
+    }
+
+    /*
+     * 装饰规则变化会改变最大化/贴边窗口的 SSD 边距；若不按新边距重新贴合当前
+     * 输出的可用区域，CSD → SSD 会把新建标题栏顶到屏幕上方之外，反向切换则会
+     * 在顶部留下空白带。这里只重算外框落位与内容尺寸，不触碰 restore_geometry。
+     */
+    if ((was_maximized && woodland_view_is_maximized(view)) ||
+        (was_snapped && woodland_view_is_snapped(view) &&
+         woodland_view_mode(view) == WOODLAND_VIEW_MODE_NORMAL)) {
+        shell_view_refit_for_margin_change(view, prev_output, &old_margins);
     }
 }
 
@@ -172,19 +214,16 @@ static void apply_always_on_top(struct woodland_view *view, enum woodland_tri wa
 static void apply_skip_taskbar(struct woodland_view *view, enum woodland_tri want_prev,
                                enum woodland_tri want)
 {
-    (void)want_prev;
-    (void)view;
-    (void)want;
     /*
-     * TODO(rules): 本版不实现。
-     *
-     * xdg-shell 没有"客户端可设的 skip_taskbar"请求（那是 X11 的
-     * _NET_WM_STATE_SKIP_TASKBAR，由客户端自己设、合成器读到），所以规则
-     * 驱动的"不进任务栏"没有协议写入口。可行的接缝是把结论写进
-     * woodland_view_wants_foreign_toplevel()（那里已经有 dde_shell 的
-     * skip_flags 判据），但这属于 P1，需要先把 policy 的"意图"和
-     * "协议事实"分清。现在留空，policy 里的值仍然可被 wctl 观察。
+     * 结论由 woodland_view_wants_foreign_toplevel() 读 policy 得出，这里只负责
+     * 让任务栏句柄跟上：map 前 mapped == false，update 是空操作（句柄由
+     * map 流程按同一判据创建）；map 后的晚到重求值会在这里创建/销毁句柄。
      */
+    if (want_prev == want) {
+        return;
+    }
+    woodland_view_update_taskbar_presence(view);
+    woodland_trace_add("rule", view->id, "skip_taskbar %d->%d", want_prev, want);
 }
 
 static void apply_minimized(struct woodland_view *view, enum woodland_tri want)
@@ -207,6 +246,29 @@ static void apply_minimized(struct woodland_view *view, enum woodland_tri want)
     woodland_trace_add("rule", view->id, "minimized ->1");
 }
 
+/*
+ * 规则生效时未放置窗口（!view->placed，map 期排在 place_initial 之前）的当前几何
+ * 还停在创建时的默认坐标，woodland_output_for_view() 在多屏下会答非所问；此时用
+ * workspace 绑定的输出（woodland_view_map 选工作区排在规则求值之前）。
+ *
+ * 已放置窗口（view->placed，如热重载重求值）可能已被拖到另一台显示器而未切换
+ * 工作区，传 NULL 让 set_mode / set_fullscreen 按窗口当前几何解析所在输出。
+ */
+static struct wlr_output *rule_target_output(const struct woodland_view *view)
+{
+    if (view->placed) {
+        return NULL;
+    }
+    /* output 挂在 workspace 所属的 group 上，不是 workspace 自己；
+     * group->wlr_output 是"绑定期间的 wlr 句柄"，正是这里要的类型，不必
+     * 再经 group->output 转一道。group 为 NULL（极端情况）或未绑定输出
+     * 时退回 NULL，交给 set_mode 走现有兜底。 */
+    if (view->workspace && view->workspace->group) {
+        return view->workspace->group->wlr_output;
+    }
+    return NULL;
+}
+
 static void apply_maximized(struct woodland_view *view, enum woodland_tri want)
 {
     struct woodland_tri_decode d = woodland_tri_decode(want);
@@ -217,7 +279,12 @@ static void apply_maximized(struct woodland_view *view, enum woodland_tri want)
     if (view->presentation.mode == WOODLAND_VIEW_MODE_MAXIMIZED) {
         return;
     }
-    if (woodland_view_transition_ok(woodland_view_set_maximized(view, true))) {
+    /*
+     * 不走 woodland_view_set_maximized()：它的公开签名不收 output，固定传 NULL，
+     * 绕不开上面说的"用窗口当前几何猜屏幕"。直接调 set_mode 拿到目标屏幕。
+     */
+    if (woodland_view_transition_ok(woodland_view_set_mode(
+            view, WOODLAND_VIEW_MODE_MAXIMIZED, rule_target_output(view)))) {
         woodland_trace_add("rule", view->id, "maximized ->1");
     }
 }
@@ -232,7 +299,7 @@ static void apply_fullscreen(struct woodland_view *view, enum woodland_tri want)
         return;
     }
     if (woodland_view_transition_ok(
-            woodland_view_set_fullscreen(view, true, NULL))) {
+            woodland_view_set_fullscreen(view, true, rule_target_output(view)))) {
         woodland_trace_add("rule", view->id, "fullscreen ->1");
     }
 }

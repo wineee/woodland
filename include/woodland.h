@@ -47,6 +47,7 @@ struct woodland_ime_relay;
 struct woodland_session_lock;
 struct wlr_pointer_constraints_v1;
 struct wlr_pointer_constraint_v1;
+struct wlr_virtual_pointer_manager_v1;
 struct woodland_window_menu;
 struct woodland_multitask_view;
 
@@ -131,15 +132,17 @@ struct woodland_xwayland_ops {
     void (*refresh_unmanaged_filters)(struct woodland_server *server);
     void (*restack_view)(struct woodland_view *view);
     void (*flush)(struct woodland_server *server);
-    bool (*move_by_wid)(struct woodland_server *server, uint32_t wid, int x, int y,
-                        uint32_t *view_id, bool *unmanaged);
+    enum woodland_xwl_move_result (*move_by_wid)(
+        struct woodland_server *server, uint32_t wid, int x, int y,
+        uint32_t *view_id, bool *unmanaged);
 };
 
-/** shell 提供给下层模块的查询/调度（cursor_lib、dnd_lib 不能反链 shell_lib）。 */
+/** shell 提供给下层模块的查询/调度（cursor_lib、dnd_lib、capture_lib 不能反链 shell_lib）。 */
 struct woodland_shell_ops {
     bool (*pointer_constraint_is_focused)(struct woodland_server *server,
                                           struct wlr_pointer_constraint_v1 *constraint);
     void (*schedule_selfcheck)(struct woodland_server *server, const char *reason);
+    void (*sync_suspended)(struct woodland_view *view);
 };
 
 /** dde-shell 协议提供的视图初始化（shell 在 map 时调用）。 */
@@ -147,9 +150,15 @@ struct woodland_dde_shell_ops {
     void (*init_view)(struct woodland_view *view);
 };
 
-/** config_lib 提供的持久化入口（protocol_lib 不能反链 config_lib）。 */
+/** config_lib 提供的持久化入口与重载后置步骤（protocol_lib / ipc_lib 不能反链 config_lib）。 */
 struct woodland_config_ops {
     bool (*appearance_save)(struct woodland_server *server);
+    /*
+     * 重载成功后的设备刷新（缩放、触摸板等“只在设备接入时读一次”的项）。
+     * 由 server 层实现并同时给 SIGHUP 与 wctl reload 使用——两条入口必须
+     * 走同一段代码，否则 wctl reload 会回 “ok:true” 却什么设备都没动。
+     */
+    void (*apply_side_effects)(struct woodland_server *server);
 };
 
 /** shell 提供的窗口动画入口（output_lib 不能反链 shell_lib）。 */
@@ -162,13 +171,43 @@ struct woodland_animation_ops {
     void (*output_destroyed)(struct woodland_server *server, struct woodland_output *output);
 };
 
+/** server 主干提供的调试入口（ipc_lib 不能反链 server 本体）。 */
+struct woodland_server_ops {
+    /** 模拟 GPU reset：连发两次 renderer lost，返回是否已排上恢复。 */
+    bool (*debug_renderer_lost)(struct woodland_server *server);
+};
+
+/** dock preview 协议提供的输入钩子（consumers: shell/cursor）。
+ *
+ * protocol_lib 不能反链 shell_lib（只链单一模块的单测会缺符号），所以
+ * dock preview popover 的命中/悬停/点击由协议层实现、经这里暴露给光标层调用。
+ * NULL = 协议层没起来，光标层照常走原路径。
+ */
+struct woodland_dock_preview_ops {
+    /** 是否有 popover 正显示（列表或 tooltip）。 */
+    bool (*active)(struct woodland_server *server);
+    /** 指针移动：刷新 hover 高亮；指针在 popover 矩形内返回 true（消费），
+     * 矩形外返回 false，调用方继续正常命中测试。 */
+    bool (*handle_motion)(struct woodland_server *server, double lx, double ly);
+    /** 隐藏 popover（锁屏时调用）。 */
+    void (*hide)(struct woodland_server *server);
+    /** 指针按下/释放：命中行/关闭按钮时返回 true 并消费事件。 */
+    bool (*handle_button)(struct woodland_server *server, uint32_t button, uint32_t state,
+                          double lx, double ly);
+    /** 新的左键 press 到达：清掉上一对可能残留的被消费 press 记账，
+     * 不消费事件（release 被快捷键捕获/设备拔掉时防误吞下一次 release）。 */
+    void (*reset_press)(struct woodland_server *server);
+};
+
 struct woodland_hooks {
+    const struct woodland_server_ops *server;
     const struct woodland_shortcut_ops *shortcut;
     const struct woodland_xwayland_ops *xwayland;
     const struct woodland_shell_ops *shell;
     const struct woodland_dde_shell_ops *dde_shell;
     const struct woodland_config_ops *config;
     const struct woodland_animation_ops *animation;
+    const struct woodland_dock_preview_ops *dock_preview;
 };
 
 struct woodland_server {
@@ -186,6 +225,25 @@ struct woodland_server {
     struct wlr_session *session;
     struct wlr_renderer *renderer;
     struct wlr_allocator *allocator;
+    /*
+     * GPU reset 恢复（server.c）：renderer->events.lost 的监听器与
+     * idle 合并状态。reset 持续期间 scenefx/wlroots 每次 begin pass
+     * 都会重复 emit lost，pending 标志保证只排一次恢复；idle_source
+     * 留句柄是为了 finish 时能取消还没跑的恢复（server 已在拆，
+     * 回调再碰它就是 use-after-free）。
+     */
+    struct wl_listener renderer_lost;
+    struct wl_event_source *renderer_recovery_idle;
+    bool renderer_recovery_pending;
+    /* 成功完成的恢复次数（wctl ping 暴露，冒烟测试据此断言合并生效） */
+    uint64_t renderer_recoveries;
+    /*
+     * renderer 已更换的广播：参数是新的 struct wlr_renderer*，发出时
+     * server->renderer/allocator 已指向新的一对、旧的还没销毁。
+     * 持有 GPU 缓存的模块（预模糊缓存等）挂这条信号重建/失效缓存；
+     * 和 view_mapped 同理，信号在 server_init 里 wl_signal_init。
+     */
+    struct wl_signal renderer_changed;
     struct wlr_scene *scene;
     struct wl_list outputs;        // struct woodland_output.link 链表头
     struct wl_listener new_output; // backend->events.new_output 监听器
@@ -246,6 +304,8 @@ struct woodland_server {
 
     /* seat 与输入 */
     struct wlr_seat *seat;
+    struct wlr_virtual_pointer_manager_v1 *virtual_pointer_manager;
+    struct wl_listener new_virtual_pointer;     // virtual_pointer_manager->events.new_virtual_pointer
     struct wl_list keyboards;                   // struct woodland_keyboard.link 链表头
     struct wlr_keyboard *debug_keyboard;        // --debug-ctl 虚拟键盘
     struct wl_listener new_input;               // backend->events.new_input 监听器
@@ -370,6 +430,7 @@ struct woodland_server {
      */
     struct woodland_rule_set rule_set;
     struct wl_list views;              // struct woodland_view.link 链表头（z 序，最上在前）
+    struct wl_list fadeouts;           // 关闭淡出项（view_fade.c），与 views 无关联
     /*
      * 当前焦点视图。
      *
@@ -383,6 +444,7 @@ struct woodland_server {
     bool placement_specified;
     struct wl_listener new_xdg_toplevel;
     struct wl_listener new_xdg_popup;
+    struct wl_listener shell_lock_changed;
 
     /* xdg-dialog-v1：模态对话框标志（焦点分配要用） */
     struct wlr_xdg_wm_dialog_v1 *xdg_dialog_manager;
@@ -429,6 +491,10 @@ struct woodland_server {
     /* 截图/录屏（src/capture） */
     struct wlr_screencopy_manager_v1 *screencopy_manager;
     struct wlr_ext_image_copy_capture_manager_v1 *image_copy_capture_manager;
+    struct wl_listener image_copy_new_session;
+    struct wl_list capture_sessions; /* struct capture_session_watch.link */
+    struct wl_list capture_views;    /* struct woodland_view.capture_link */
+    struct wl_listener capture_lock_changed;
     struct wlr_ext_output_image_capture_source_manager_v1 *output_capture_source_manager;
     struct wl_listener output_capture_request;
     struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1 *toplevel_capture_manager;
@@ -447,6 +513,7 @@ struct woodland_server {
     struct wl_list xwayland_unmanaged;              // override-redirect 窗口链表头
     struct wlr_scene_tree *xwayland_unmanaged_tree; // 浮在普通视图之上
     struct wl_listener new_xwayland_surface;
+    struct wl_listener xwayland_server_start;
     struct wl_listener xwayland_ready;
 
     /*

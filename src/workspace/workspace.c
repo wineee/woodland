@@ -357,10 +357,12 @@ void woodland_workspace_sync_outputs(struct woodland_server *server)
         return;
     }
 
+    bool binding_changed = false;
     struct woodland_workspace_group *group, *tmp;
     wl_list_for_each_safe(group, tmp, &server->workspace_groups, link) {
         if (group->output && !output_is_live(server, group->output)) {
             workspace_group_unbind(group);
+            binding_changed = true;
         }
     }
 
@@ -385,6 +387,7 @@ void woodland_workspace_sync_outputs(struct woodland_server *server)
             }
             if (free_group) {
                 workspace_group_bind(free_group, output);
+                binding_changed = true;
             }
         }
     }
@@ -411,6 +414,9 @@ void woodland_workspace_sync_outputs(struct woodland_server *server)
         }
     }
     server->active_workspace = server->active_group ? server->active_group->active : NULL;
+    if (binding_changed) {
+        woodland_shell_sync_suspended(server);
+    }
 }
 
 /* ==================== 初始化/释放 ==================== */
@@ -668,6 +674,7 @@ void woodland_workspace_switch_focus(struct woodland_server *server,
         woodland_focus_fallback_in_group(server, group);
     }
 
+    woodland_shell_sync_suspended(server);
     woodland_signal_emit(&server->workspace_changed, target);
 }
 
@@ -702,12 +709,28 @@ void woodland_workspace_move_view(struct woodland_view *view,
     /*
      * 两个工作区的布局都要重排：迁出的那个少了成员（master 的 stack 要重分
      * 高度），迁入的那个多了成员。stacking 下两条都是 no-op。
+     * 若从平铺迁入 stacking，先快照平铺目标外框，等 target 的 arrange 恢复
+     * SSD 后再还原浮动几何/收回屏幕外窗口；反之从浮动迁入平铺前先记住比例
+     * 位置与内容尺寸。
      */
     struct woodland_workspace *from = view->workspace;
+    struct woodland_layout_member *prev_member =
+        from ? woodland_layout_member_of(&from->layout, view) : NULL;
+    bool was_tiled = (prev_member != NULL);
+    struct wlr_box prev_target = was_tiled ? prev_member->target : (struct wlr_box){0};
+    if (!was_tiled && from &&
+        woodland_layout_mode(&target->layout) != WOODLAND_LAYOUT_STACKING &&
+        view->policy.floating != WOODLAND_TRI_TRUE) {
+        woodland_layout_remember_float(view, &from->layout);
+    }
     if (from) {
         woodland_layout_remove(&from->layout, view);
     }
     view->workspace = target;
+    if (view->layout_float_restore.pending_restore &&
+        woodland_layout_mode(&target->layout) == WOODLAND_LAYOUT_STACKING) {
+        target->layout.has_pending_float_restore = true;
+    }
     if (view->scene_tree && target->tree) {
         wlr_scene_node_reparent(woodland_view_root_node(view), target->tree);
     }
@@ -715,4 +738,8 @@ void woodland_workspace_move_view(struct woodland_view *view,
         woodland_layout_arrange(&from->layout);
     }
     woodland_layout_arrange(&target->layout);
+    if (was_tiled &&
+        woodland_layout_mode(&target->layout) == WOODLAND_LAYOUT_STACKING) {
+        woodland_layout_restore_floating_view(view, &target->layout, &prev_target);
+    }
 }

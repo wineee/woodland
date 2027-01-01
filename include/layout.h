@@ -86,6 +86,9 @@ struct woodland_layout {
     double scroll_offset;                // 视口左缘相对第一列左缘的偏移（布局坐标）
     bool scroll_to_focus;                // arrange 时是否把焦点列滚进视口
 
+    /* 输出不可用时切回 stacking 留下的待恢复标记，输出重绑/可用后在 arrange 补齐。 */
+    bool has_pending_float_restore;
+
     /*
      * 布局版本号：任何结构变化（增删成员、改比例、切模式）都自增。
      * 调用方据此判断"要不要重新 arrange"，避免无谓地给客户端发 configure。
@@ -200,6 +203,28 @@ void woodland_layout_remove(struct woodland_layout *layout, struct woodland_view
  * 的链表顺序（z 序），因此新窗口总是落在已有成员之后。
  */
 void woodland_layout_sync_members(struct woodland_layout *layout);
+
+/**
+ * 记录浮动窗口进入平铺前的位置比例与内容尺寸。
+ * 应在窗口从浮动进入平铺成员表之前调用；平铺布局之间互切不要调用。
+ */
+void woodland_layout_remember_float(struct woodland_view *view,
+                                    struct woodland_layout *layout);
+
+/**
+ * 在平铺工作区首次 map 窗口时，仅记录客户端自然内容尺寸（不记 has_pos），
+ * 供日后退回 stacking 时还原合理窗口尺寸。已有 has_size 时不覆盖。
+ */
+void woodland_layout_remember_natural_size(struct woodland_view *view);
+
+/**
+ * 单个窗口离开平铺进入浮动/stacking 时恢复几何（如迁入 stacking 工作区或规则改为 floating）。
+ * prev_tiled_box 为离开前的布局 target 外框（可为 NULL）。
+ * 调用前必须已把窗口移出平铺成员表并对齐装饰（SSD margins 已是浮动态）。
+ */
+void woodland_layout_restore_floating_view(struct woodland_view *view,
+                                           struct woodland_layout *layout,
+                                           const struct wlr_box *prev_tiled_box);
 
 /* ==================== 排布 ==================== */
 

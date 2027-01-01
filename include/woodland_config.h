@@ -12,6 +12,7 @@
 #include "anim.h"
 #include "magnifier.h"
 #include "placement.h"
+#include "window_rules.h"
 
 struct woodland_server;
 struct woodland_json;
@@ -84,11 +85,60 @@ struct woodland_config_keyboard {
     int32_t repeat_delay;
 };
 
+/*
+ * [input.touchpad] 枚举项。零值一律是 UNSET（calloc/默认初始化天然未配置），
+ * 未配置的设备保持 libinput 默认值不被覆盖；与 window_rules 的三态布尔同一
+ * 思路："没写"和"明确要求关闭"必须能区分。
+ */
+enum woodland_touchpad_tap_map {
+    WOODLAND_TOUCHPAD_TAP_MAP_UNSET = 0,
+    WOODLAND_TOUCHPAD_TAP_MAP_LRM,
+    WOODLAND_TOUCHPAD_TAP_MAP_LMR,
+};
+
+enum woodland_touchpad_click_method {
+    WOODLAND_TOUCHPAD_CLICK_METHOD_UNSET = 0,
+    WOODLAND_TOUCHPAD_CLICK_METHOD_NONE,
+    WOODLAND_TOUCHPAD_CLICK_METHOD_BUTTON_AREAS,
+    WOODLAND_TOUCHPAD_CLICK_METHOD_CLICKFINGER,
+};
+
+enum woodland_touchpad_clickfinger_map {
+    WOODLAND_TOUCHPAD_CLICKFINGER_MAP_UNSET = 0,
+    WOODLAND_TOUCHPAD_CLICKFINGER_MAP_LRM,
+    WOODLAND_TOUCHPAD_CLICKFINGER_MAP_LMR,
+};
+
+enum woodland_touchpad_scroll_method {
+    WOODLAND_TOUCHPAD_SCROLL_METHOD_UNSET = 0,
+    WOODLAND_TOUCHPAD_SCROLL_METHOD_NONE,
+    WOODLAND_TOUCHPAD_SCROLL_METHOD_2FG,
+    WOODLAND_TOUCHPAD_SCROLL_METHOD_EDGE,
+};
+
+enum woodland_touchpad_send_events {
+    WOODLAND_TOUCHPAD_SEND_EVENTS_UNSET = 0,
+    WOODLAND_TOUCHPAD_SEND_EVENTS_ENABLED,
+    WOODLAND_TOUCHPAD_SEND_EVENTS_DISABLED,
+    WOODLAND_TOUCHPAD_SEND_EVENTS_DISABLED_ON_EXTERNAL_MOUSE,
+};
+
 struct woodland_config_touchpad {
     bool tap_to_click;
     bool natural_scroll;
     double accel_speed;
     char *accel_profile; /* "flat" | "adaptive" */
+    /* 以下为扩展项（对齐 labwc <libinput><device>），UNSET 表示不覆盖设备默认 */
+    enum woodland_touchpad_tap_map tap_button_map;
+    enum woodland_tri tap_and_drag;
+    enum woodland_tri drag_lock;
+    enum woodland_tri dwt; /* disable-while-typing */
+    enum woodland_touchpad_click_method click_method;
+    enum woodland_touchpad_clickfinger_map clickfinger_button_map;
+    enum woodland_tri middle_emulation;
+    enum woodland_tri left_handed;
+    enum woodland_touchpad_scroll_method scroll_method;
+    enum woodland_touchpad_send_events send_events_mode;
 };
 
 struct woodland_config_output_rule {
@@ -166,11 +216,20 @@ struct woodland_config_animation {
     bool enabled;
     uint32_t duration_ms;
     struct woodland_anim_curve curve;
-    struct woodland_config_animation_event open;      /* P0:淡入 */
-    struct woodland_config_animation_event close;     /* P0:淡出 */
-    struct woodland_config_animation_event geometry;  /* P1:最大化/还原/重排 */
-    struct woodland_config_animation_event workspace; /* P3:默认关 */
+    struct woodland_config_animation_event open;     /* P0:淡入 */
+    struct woodland_config_animation_event close;    /* P0:淡出 */
+    struct woodland_config_animation_event minimize; /* P2:最小化/还原淡出淡入 */
+    /*
+     * P1 几何补间：位置与尺寸是两条独立时间线（见 docs/animation.md §3 P1 二期草案
+     * 第 1 点），各自 enabled/duration_ms/curve，互不依赖——resize 关闭时 move 仍可
+     * 补间，尺寸直接跳变；反之也成立。两者共享的旧字段名 geometry/geometry_curve
+     * 保留给 move（兼容旧配置与现有 [animation.geometry] 表），resize 是新增表。
+     */
+    struct woodland_config_animation_event geometry;        /* P1:位置补间（移动/重排/贴边） */
+    struct woodland_config_animation_event geometry_resize; /* P1:尺寸补间（最大化/还原/重排） */
+    struct woodland_config_animation_event workspace;       /* P3:默认关 */
     struct woodland_anim_curve geometry_curve;
+    struct woodland_anim_curve geometry_resize_curve;
 };
 
 /*
@@ -190,8 +249,9 @@ struct woodland_config_animation {
  * 渲染消费方（ssd / icon / effect）只读 server->config，协议层负责写——
  * 和 view->ssd_overrides 同一套思路，只是粒度是用户级而不是窗口级。
  *
- * monospace_font / window_opacity 仍没有渲染消费方（wctl 标 recorded_only），
- * 但它们同样落盘，保证重启后能恢复。
+ * monospace_font / window_opacity 仍没有合成器渲染消费方（wctl 标 recorded_only；
+ * window_opacity 对齐上游 treeland 语义，仅记录并通过 treeland-appearance-v1
+ * 广播给客户端，不由合成器强行叠乘到所有窗口）。两者同样落盘，保证重启后能恢复。
  */
 struct woodland_config_appearance {
     bool color_scheme_set; /* 协议设过配色方案；false 时按浅色渲染 */
@@ -231,6 +291,19 @@ struct woodland_config_a11y {
     bool magnifier_animate;      /* [a11y] magnifier_animate，默认 true */
 };
 
+/*
+ * 一条从 TOML 解析出来的窗口规则，连同它引用的字符串。
+ *
+ * woodland_window_rule 里的 const char * 全部指向 strings[]，销毁时只需要一个循环；
+ * 逐字段 free 有 20 多个可空指针，漏一个就是泄漏。规则体本身只读，从不深拷贝。
+ */
+struct woodland_rule_owned {
+    struct wl_list link; /* struct woodland_config.window_rules */
+    struct woodland_window_rule rule;
+    char **strings;
+    size_t nstrings;
+};
+
 struct woodland_config {
     char *loaded_path; /* 实际生效的文件路径，无文件或内置默认时为 NULL */
     struct woodland_config_general general;
@@ -244,7 +317,29 @@ struct woodland_config {
     struct wl_list output_rules; /* struct woodland_config_output_rule.link */
     struct woodland_config_xwayland xwayland;
     struct woodland_config_a11y a11y;
+    /*
+     * 窗口规则（来自 [[window_rule]]）。每条独立 calloc，生命周期随 config。
+     * flat_rules 是摊平后的只读数组，server->rule_set 借用它；
+     * 所以切换配置时必须先让 rule_set 指向新数组，再销毁旧 config。
+     */
+    struct wl_list window_rules; /* struct woodland_rule_owned.link */
+    struct woodland_window_rule *flat_rules;
+    size_t nwindow_rules;
 };
+
+struct toml_doc;
+
+/**
+ * 解析 [[window_rule]]，追加到 cfg->window_rules 并摊平。
+ *
+ * 每条规则整条校验：类型写错、枚举值不认识、数值越界都丢弃**整条**并报行号，
+ * 因为半条规则（比如少了一个 match 条件）会命中不该命中的窗口，比没有规则更危险。
+ * 未知键只打 INFO，不拒绝。返回被接受的规则条数。
+ */
+size_t woodland_config_parse_window_rules(const struct toml_doc *doc, struct woodland_config *cfg);
+
+/** 释放规则及其字符串，并清空摊平数组。 */
+void woodland_config_free_window_rules(struct woodland_config *cfg);
 
 /**
  * 初始化配置对象为硬编码内置默认值。

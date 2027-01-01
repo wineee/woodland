@@ -83,6 +83,7 @@ struct ipc_command {
 
 static const struct ipc_field_doc ping_fields[] = {
     {"pid", "int", "compositor process id"},
+    {"renderer_recoveries", "int", "completed GPU reset renderer recoveries"},
 };
 
 static const struct ipc_field_doc magnifier_fields[] = {
@@ -95,6 +96,7 @@ static const struct ipc_field_doc magnifier_fields[] = {
 
 static const struct ipc_field_doc get_tree_fields[] = {
     {"views[].anim_offset", "[int,int]", "geometry tween render offset, [0,0] at rest"},
+    {"schema_version", "int", "wctl JSON schema version (incremented on breaking changes)"},
     {"pid", "int", "compositor process id"},
     {"ipc", "str", "debug socket path"},
     {"placement_policy", "str", "cascade | center | cursor | autoplace"},
@@ -131,8 +133,10 @@ static const struct ipc_field_doc get_tree_fields[] = {
      "toplevels (int: mapped windows tracked), contexts (int: dock preview "
      "contexts), request_count (int), last_request (str|null), "
      "last_outcome (str|null), dock_request_count (int), "
-     "last_dock_request (str|null), dock_preview (str: always \"recorded\", "
-     "the popover itself is not rendered)"},
+     "last_dock_request (str|null), dock_preview (str: rendered|idle), "
+     "dock_preview_rows (int), dock_preview_owner (bool), "
+     "dock_preview_pointer_inside (bool), "
+     "dock_preview_x/y/width/height (int: popover rect, x/y -1 when hidden)"},
     {"security_context", "obj",
      "wp-security-context-v1: available (bool), commit_count (int), "
      "last_engine (str|null), last_app_id (str|null), "
@@ -183,13 +187,14 @@ static const struct ipc_field_doc get_tree_fields[] = {
      "activated, focusable, restorable, scene_visible, tearing, parent, "
      "policy_floating/policy_maximized/policy_fullscreen/policy_minimized/"
      "policy_always_on_top/policy_skip_taskbar (str: true|false|unset), "
-     "policy_decoration (str|null: server|client), "
+     "policy_decoration (str|null: server|client|none), "
      "rules_matched (bool), rules_matched_count (int), "
      "foreign_toplevel{tracked,identifier,handles,icon_geometry}, "
      "outer[x,y,w,h], content[x,y,w,h], "
      "ssd{present,active,margins,"
      "palette{dark,titlebar_active,titlebar_inactive,"
      "border_active,border_inactive}}, "
+     "icon{client_name,client_buffers,source}, "
      "deco{managed,titlebar,border_width,border_rgba,"
      "corner_radius,shadow_radius,shadow_offset,"
      "shadow_rgba,rendered[]}, "
@@ -207,6 +212,7 @@ static const struct ipc_field_doc get_focus_fields_doc[] = {
     {"recorded_view", "int|null", "id the compositor tracks as focused"},
     {"keyboard_view", "int|null", "view holding real keyboard focus"},
     {"keyboard_focused", "bool", "some surface has keyboard focus"},
+    {"pointer_view", "int|null", "view holding real pointer focus"},
     {"layer", "str|null", "namespace of focused layer-shell surface"},
     {"seat", "bool", "a seat exists"},
     {"title", "str|null", "title of the focused view"},
@@ -236,7 +242,7 @@ static const struct ipc_field_doc get_listeners_fields[] = {
 static const struct ipc_field_doc dump_scene_fields[] = {
     {"tree", "obj",
      "scene graph: type, enabled, x, y, w, h, "
-     "rgba|opacity+has_buffer, rect corners+clip, children[], truncated"},
+     "rgba|opacity+has_buffer+corners, rect corners+clip, children[], truncated"},
     {"nodes", "int", "nodes emitted (caps at 2000, depth 8)"},
     {"error", "str", "set instead of tree when no scene exists"},
 };
@@ -292,6 +298,7 @@ static const struct ipc_field_doc wait_fields[] = {
 };
 
 static const struct ipc_field_doc help_fields[] = {
+    {"schema_version", "int", "wctl JSON schema version (incremented on breaking changes)"},
     {"commands", "obj[]", "this list: name, desc, fields[{name,type,desc}]"},
 };
 /* handler 原型：表在上面，实现在后面；新增命令时两边一起补 */
@@ -490,6 +497,9 @@ static void obj_rule_policy(struct woodland_json_obj *obj,
         break;
     case WOODLAND_RULE_DECO_CLIENT:
         deco = "client";
+        break;
+    case WOODLAND_RULE_DECO_NONE:
+        deco = "none";
         break;
     case WOODLAND_RULE_DECO_UNSET:
         break;
@@ -791,6 +801,14 @@ static void append_view_details(struct woodland_server *server, struct woodland_
     woodland_json_obj_close(&pal);
     woodland_json_obj_close(&ssd);
 
+    woodland_json_obj_key(&obj, "icon");
+    struct woodland_json_obj icon_obj;
+    woodland_json_obj_open(&icon_obj, out);
+    woodland_json_obj_str(&icon_obj, "client_name", view->icon.name);
+    woodland_json_obj_int(&icon_obj, "client_buffers", (long long)view->icon.buffer_count);
+    woodland_json_obj_str(&icon_obj, "source", woodland_icon_source_name(view->icon.last_source));
+    woodland_json_obj_close(&icon_obj);
+
     /*
      * treeland-decoration 的每窗口覆盖。只回"客户端接管了什么"：
      * 没 set 过的属性不出现（协议里每个属性都是 opt-in），这样
@@ -832,21 +850,23 @@ static void append_view_details(struct woodland_server *server, struct woodland_
     woodland_json_obj_key(&deco, "rendered");
     struct woodland_json_arr rendered;
     woodland_json_arr_open(&rendered, out);
-    if (view->ssd_overrides.border_set) {
+    /* CSD 窗口（没有协商到服务端装饰）：值照记，但一律不渲染 */
+    const bool ssd_on = !woodland_view_uses_csd(view);
+    if (ssd_on && view->ssd_overrides.border_set) {
         woodland_json_arr_sep(&rendered);
         woodland_json_string(out, "border");
     }
-    if (view->ssd_overrides.titlebar_set) {
+    if (ssd_on && view->ssd_overrides.titlebar_set) {
         woodland_json_arr_sep(&rendered);
         woodland_json_string(out, "titlebar");
     }
 #if WOODLAND_HAVE_EFFECTS
-    if (view->ssd_overrides.corner_radius_set &&
+    if (ssd_on && view->ssd_overrides.corner_radius_set &&
         woodland_effect_server_enabled(view->server)) {
         woodland_json_arr_sep(&rendered);
         woodland_json_string(out, "corner_radius");
     }
-    if (view->ssd_overrides.shadow_set &&
+    if (ssd_on && view->ssd_overrides.shadow_set &&
         woodland_effect_server_enabled(view->server)) {
         woodland_json_arr_sep(&rendered);
         woodland_json_string(out, "shadow");
@@ -929,6 +949,7 @@ static void ipc_get_tree(struct woodland_server *server, struct woodland_json *o
     /* first=false：ok/cmd 前缀已经手写，后面的字段自动带前置逗号 */
     struct woodland_json_obj obj = {.json = out, .first = false};
     woodland_json_raw(out, "{\"ok\":true,\"cmd\":\"get_tree\"");
+    woodland_json_obj_int(&obj, "schema_version", WOODLAND_IPC_SCHEMA_VERSION);
     woodland_json_obj_int(&obj, "pid", (long long)getpid());
     woodland_json_obj_str(&obj, "ipc", server->ipc_path);
     woodland_json_obj_str(&obj, "placement_policy",
@@ -1083,6 +1104,9 @@ static void write_focus_fields(struct woodland_server *server, struct woodland_j
     obj_view_id(obj, "view", focused);
     obj_view_id(obj, "recorded_view", server->focused_view);
     obj_view_id(obj, "keyboard_view", keyboard_view);
+    obj_view_id(obj, "pointer_view",
+                server->seat ? woodland_view_from_surface(server->seat->pointer_state.focused_surface)
+                             : NULL);
     woodland_json_obj_bool(obj, "keyboard_focused",
                            server->seat && server->seat->keyboard_state.focused_surface);
     woodland_json_obj_str(obj, "layer",
@@ -1195,6 +1219,12 @@ static void dump_node(struct scene_dump_ctx *ctx, struct wlr_scene_node *node, i
         woodland_json_obj_int(&obj, "h", buffer->dst_height);
         woodland_json_obj_int(&obj, "opacity", (int)(buffer->opacity * 100.0f + 0.5f));
         woodland_json_obj_bool(&obj, "has_buffer", buffer->buffer != NULL);
+#if WOODLAND_HAVE_EFFECTS
+        int corners[4] = {buffer->corners.top_left, buffer->corners.top_right,
+                          buffer->corners.bottom_right, buffer->corners.bottom_left};
+        woodland_json_obj_key(&obj, "corners");
+        woodland_json_int_array(out, corners, 4);
+#endif
     }
 #if WOODLAND_HAVE_EFFECTS
     else if (node->type == WLR_SCENE_NODE_BLUR) {
@@ -1290,7 +1320,32 @@ static void ipc_get_config(struct woodland_server *server, struct woodland_json 
 
 static bool ipc_reload_config(struct woodland_server *server, struct woodland_json *out)
 {
+    /*
+     * reload 会改动在线设备：[[output]] 的缩放、[input.touchpad] 都只在设备
+     * 接入时读过一次，重载后要重新落到设备上。这与 move/focus 同属写操作，
+     * 按 src/ipc/AGENTS.md 的“默认只读”约束必须由 --debug-ctl 开放。
+     */
+    if (!server->debug_ctl) {
+        struct woodland_json_obj deny;
+        woodland_json_obj_open(&deny, out);
+        woodland_json_obj_bool(&deny, "ok", false);
+        woodland_json_obj_str(&deny, "cmd", "reload_config");
+        woodland_json_obj_bool(&deny, "reloaded", false);
+        woodland_json_obj_str(&deny, "error",
+                              "write commands disabled: start woodland with --debug-ctl");
+        woodland_json_obj_close(&deny);
+        return false;
+    }
+
     bool ok = woodland_config_reload(server);
+    /*
+     * 与 SIGHUP 走同一个后置步骤：[[output]] 的缩放、[input.touchpad] 都
+     * 只在设备接入时读过一次。之前这里只调 woodland_config_reload，导致
+     * wctl reload 回报 ok:true 但在线触摸板/输出一个都没刷新。
+     */
+    if (ok && server->hooks.config && server->hooks.config->apply_side_effects) {
+        server->hooks.config->apply_side_effects(server);
+    }
     struct woodland_json_obj obj;
     woodland_json_obj_open(&obj, out);
     woodland_json_obj_bool(&obj, "ok", ok);
@@ -1310,6 +1365,7 @@ static void ipc_help(const struct woodland_server *server, struct woodland_json 
     woodland_json_obj_open(&obj, out);
     woodland_json_obj_bool(&obj, "ok", true);
     woodland_json_obj_str(&obj, "cmd", "help");
+    woodland_json_obj_int(&obj, "schema_version", WOODLAND_IPC_SCHEMA_VERSION);
 
     woodland_json_obj_key(&obj, "commands");
     struct woodland_json_arr cmds;
@@ -1366,13 +1422,14 @@ static bool ipc_cmd_help(struct woodland_server *server, const char *args,
 static bool ipc_cmd_ping(struct woodland_server *server, const char *args,
                          struct woodland_json *out)
 {
-    (void)server;
     (void)args;
     struct woodland_json_obj obj;
     woodland_json_obj_open(&obj, out);
     woodland_json_obj_bool(&obj, "ok", true);
     woodland_json_obj_str(&obj, "cmd", "ping");
     woodland_json_obj_int(&obj, "pid", (long long)getpid());
+    woodland_json_obj_int(&obj, "renderer_recoveries",
+                          (long long)server->renderer_recoveries);
     woodland_json_obj_close(&obj);
     return true;
 }

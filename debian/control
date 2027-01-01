@@ -7,9 +7,6 @@ Build-Depends:
  meson (>= 1.4),
  ninja-build,
  pkg-config,
- gcc-14,
- g++-14,
- patchelf,
  libwayland-dev,
  wayland-protocols,
  libxkbcommon-dev,
@@ -23,34 +20,29 @@ Build-Depends:
  libegl-dev,
  libgles-dev,
  libvulkan-dev,
+ glslang-tools,
+ hwdata,
  libseat-dev,
  libudev-dev,
  libdisplay-info-dev,
- hwdata,
  libliftoff-dev,
- libevdev-dev,
- libmtdev-dev,
- libwacom-dev,
- libpng-dev,
- libjpeg-dev,
- libwebp-dev,
  liblcms2-dev,
  libpixman-1-dev,
- glslang-tools,
- libxml2-dev,
- libffi-dev,
- bison,
- flex,
  xwayland,
  libxcb1-dev,
  libxcb-composite0-dev,
+ libxcb-dri3-dev,
+ libxcb-errors-dev,
  libxcb-ewmh-dev,
  libxcb-icccm4-dev,
+ libxcb-present-dev,
+ libxcb-render0-dev,
  libxcb-render-util0-dev,
  libxcb-res0-dev,
+ libxcb-shape0-dev,
+ libxcb-shm0-dev,
  libxcb-xfixes0-dev,
- libxcb-xinput-dev,
- libxcb-xkb-dev
+ libxcb-xinput-dev
 Standards-Version: 4.7.0
 Homepage: https://github.com/dwapp/woodland
 Rules-Requires-Root: no
@@ -72,7 +64,6 @@ Description: lightweight Wayland compositor based on wlroots
  session integration is provided by companion packages such as
  woodland-dde-session.
  .
- wlroots 0.21 is not released yet and needs newer wayland, libdrm,
- xkbcommon and pixman than current distributions ship, so the pinned
- wlroots/scenefx and the libraries pulled in by meson wraps are
- bundled in /usr/lib/woodland for now. See debian/README.source.
+ wlroots 0.21 is not released yet, so the pinned wlroots/scenefx
+ libraries are bundled in /usr/lib/woodland for now. See
+ debian/README.source.

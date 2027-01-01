@@ -142,6 +142,17 @@ void woodland_ssd_destroy(struct woodland_view *view);
 /** 重建/更新 SSD 几何（内容尺寸或状态变化后调用）。 */
 void woodland_ssd_update(struct woodland_view *view);
 
+/*
+ * 尺寸补间期间调用：把 SSD 按当前插值出的内容宽高 (w, h) 重新布局，
+ * 而不是像 woodland_ssd_update() 那样重新读真实内容尺寸。
+ * - w > 0 && h > 0：启用展示尺寸覆盖（layout_w/layout_h），仅重新定位既有节点
+ *   （不调用 Pango 重排标题文字），并经 ssd_apply_state() 同步 buttons_hidden 显隐；
+ *   期间 woodland_ssd_update() 只更新逻辑真值 width/height，不覆写展示尺寸。
+ * - w <= 0 || h <= 0：清除覆盖并恢复 layout_w/layout_h = width/height，
+ *   做一次完整的文字排版与状态同步。
+ */
+void woodland_ssd_update_geometry(struct woodland_view *view, int w, int h);
+
 /**
  * 装饰覆盖值变了一次，重排并刷新颜色。
  *
@@ -153,6 +164,14 @@ void woodland_ssd_deco_changed(struct woodland_view *view);
 
 /** 切换激活态（颜色两态）。 */
 void woodland_ssd_set_active(struct woodland_view *view, bool active);
+
+/**
+ * 缩放所有 SSD 矩形节点（标题栏、边框/外框、按钮底色）的透明度，opacity ∈ [0, 1]。
+ *
+ * 值保存在 SSD 内部：动画中途触发 set_active / update / hover / pressed 时会保留
+ * 该缩放系数，不会被复位回 1.0。
+ */
+void woodland_ssd_set_opacity(struct woodland_view *view, float opacity);
 
 /**
  * 设置按钮悬停态（part 为 WOODLAND_SSD_BUTTON_* 或 WOODLAND_SSD_NONE）。

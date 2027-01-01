@@ -35,6 +35,8 @@ struct woodland_layer_surface {
     struct wlr_layer_surface_v1 *layer_surface;
     struct wlr_scene_layer_surface_v1 *scene_layer_surface;
     bool mapped;
+    int32_t committed_width;  /* 上次 commit 的已提交表面逻辑尺寸，buffer-only resize 判据 */
+    int32_t committed_height;
     enum woodland_layer_scope scope; /* get_layer_surface 时固定 */
     struct woodland_effect_state effect;
     struct wl_list popups; // struct woodland_layer_popup.link 链表
@@ -50,6 +52,8 @@ struct woodland_layer_popup {
     struct wlr_xdg_popup *xdg_popup;
     struct wlr_scene_tree *scene_tree;
     struct wlr_scene_tree *container; // 挂在 server->popup_tree 下的容器节点（若未提升为 NULL）
+    struct wlr_box last_geometry;     // 上次 commit 生效的几何，嵌套 popup 重新约束判据
+    bool geometry_valid;
     struct wl_list link;              // woodland_layer_surface.popups
     struct wl_listener commit;
     struct wl_listener destroy;
@@ -118,5 +122,14 @@ void woodland_layer_update_top_layer_visibility(struct woodland_server *server);
  * 本函数只读 server 的 scene 字段，语义上属图层 z 序，归 layer 模块最贴。
  */
 void woodland_server_raise_special_trees(struct woodland_server *server, bool above_all);
+
+/**
+ * 收敛 xwayland_unmanaged_tree 的场景 Z 序：
+ *   layer_tree[0..2] (BG/BOTTOM/TOP) < xwayland_unmanaged_tree < layer_tree[3] (OVERLAY)
+ *     < popup_tree < snap_mask_tree < privileged_overlay_tree
+ * 既保证 TOP 面板（如 Dock）上的 XEmbed 托盘图标与 X11 菜单可见，又避免 X11 悬浮窗
+ * 盖住 OVERLAY 层（截屏选区/OSD）。
+ */
+void woodland_server_place_xwayland_unmanaged_tree(struct woodland_server *server);
 
 #endif

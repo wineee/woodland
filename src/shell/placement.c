@@ -926,8 +926,9 @@ void woodland_view_place_initial(struct woodland_view *view)
 void woodland_view_apply_outer_geometry(struct woodland_view *view, const struct wlr_box *box)
 {
     /* P1：逻辑几何立即到位，渲染偏移交给 root_tree 补间（docs/animation.md §4.3） */
-    struct wlr_box from;
+    struct wlr_box from, from_content;
     woodland_view_outer_box(view, &from);
+    woodland_view_content_box(view, &from_content);
     struct woodland_ssd_margins margins;
     woodland_ssd_get_margins(view, &margins);
     int content_w = box->width - margins.left - margins.right;
@@ -945,6 +946,8 @@ void woodland_view_apply_outer_geometry(struct woodland_view *view, const struct
     woodland_view_request_size(view, content_w, content_h);
     woodland_view_update_outputs(view);
     woodland_view_anim_begin_geometry(view, &from, box);
+    woodland_view_anim_begin_resize(view, from_content.width, from_content.height, content_w,
+                                    content_h);
 }
 
 void woodland_view_set_tiled(struct woodland_view *view, uint32_t edges)
@@ -963,6 +966,28 @@ void woodland_view_set_tiled(struct woodland_view *view, uint32_t edges)
             wlr_xdg_toplevel_set_tiled(view->xdg_toplevel, edges);
         } else {
             view->xdg_toplevel->scheduled.tiled = edges;
+        }
+    }
+}
+
+void woodland_view_set_constrained(struct woodland_view *view, uint32_t edges)
+{
+    if (!view) {
+        return;
+    }
+#if WOODLAND_HAVE_XWAYLAND
+    if (view->type == WOODLAND_VIEW_XWAYLAND) {
+        return;
+    }
+#endif
+    if (view->xdg_toplevel && view->xdg_toplevel->base) {
+        if (view->xdg_toplevel->scheduled.constrained == edges) {
+            return;
+        }
+        if (view->xdg_toplevel->base->client && view->xdg_toplevel->base->initialized) {
+            wlr_xdg_toplevel_set_constrained(view->xdg_toplevel, edges);
+        } else {
+            view->xdg_toplevel->scheduled.constrained = edges;
         }
     }
 }
@@ -1138,9 +1163,16 @@ void woodland_shell_handle_output_workarea_change(struct woodland_server *server
         if (!view->mapped || !view->scene_tree) {
             continue;
         }
+        /*
+         * popup 的约束盒按 popup 所在输出取，可能与窗口中心所在输出不同：
+         * 跨屏菜单在邻屏面板预留变化时也要重新约束，故 popup 同步不进
+         * 下面的输出过滤（reconstrain 差量下发，无变化不发 configure）。
+         */
+        woodland_view_sync_popups(view);
         if (woodland_output_for_view(view) != output) {
             continue;
         }
+        woodland_view_sync_bounds(view);
         /* 布局成员的几何已经由上面重排过，浮动那套目标计算会跟它打架。 */
         if (view->workspace &&
             woodland_layout_member_of(&view->workspace->layout, view)) {

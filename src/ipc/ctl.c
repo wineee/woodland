@@ -30,10 +30,8 @@
 #include "focus.h"
 #include "ipc.h"
 #include "layout.h"
-#include "magnifier.h"
 #include "seat.h"
 #include "session_lock.h"
-#include "show_desktop.h"
 #include "ssd.h"
 #include "trace.h"
 #include "util/json.h"
@@ -77,6 +75,8 @@ static const struct ctl_cmd_doc ctl_docs[] = {
      "send a key to the focused client only (bypasses compositor shortcuts)"},
     {"key", "key <linux_keycode> <press|release|tap>",
      "emit a real key event on the debug virtual keyboard (goes through shortcuts, switcher, menu, IME, and client)"},
+    {"gpu_reset", "gpu_reset",
+     "simulate a GPU reset (emit renderer lost twice; recovery must coalesce to one)"},
 };
 
 #define CTL_CMD_COUNT (sizeof(ctl_docs) / sizeof(ctl_docs[0]))
@@ -245,6 +245,7 @@ static bool ctl_view_cmd(struct woodland_server *server, const char *cmd, const 
             struct woodland_ssd_margins m = {0};
             woodland_ssd_get_margins(view, &m);
             woodland_view_anim_settle_geometry(view);
+            woodland_view_anim_settle_resize(view);
             wlr_scene_node_set_position(&view->scene_tree->node, (int)v[1] + m.left,
                                         (int)v[2] + m.top);
             woodland_view_update_outputs(view);
@@ -366,26 +367,26 @@ static bool ctl_show_desktop(struct woodland_server *server, const char *args,
         return false;
     }
 
-    bool changed = false;
+    struct woodland_action_request req = {.source = WOODLAND_ACTION_SOURCE_DEBUG};
     if (strcmp(mode, "on") == 0) {
-        changed = woodland_show_desktop_show(server);
+        req.action = WOODLAND_ACTION_SHOW_DESKTOP_SHOW;
     } else if (strcmp(mode, "off") == 0) {
-        changed = woodland_show_desktop_hide(server);
+        req.action = WOODLAND_ACTION_SHOW_DESKTOP_HIDE;
     } else if (strcmp(mode, "toggle") == 0) {
-        changed = woodland_show_desktop_toggle(server);
+        req.action = WOODLAND_ACTION_SHOW_DESKTOP_TOGGLE;
     } else {
         respond(out, "show_desktop", false, "mode must be on|off|toggle");
         return false;
     }
 
-    if (!changed) {
+    if (woodland_action_run(server, &req) != WOODLAND_ACTION_OK) {
         /* 没东西可藏/可还原或条件不满足时如实报错，不返回一个"成功但什么都没发生" */
         const char *reason = "no window to hide on this workspace";
         if (woodland_session_lock_is_locked(server)) {
             reason = "session is locked";
-        } else if (strcmp(mode, "on") == 0 && woodland_show_desktop_is_active(server)) {
+        } else if (strcmp(mode, "on") == 0 && woodland_action_show_desktop_is_active(server)) {
             reason = "show-desktop is already active";
-        } else if (strcmp(mode, "off") == 0 && !woodland_show_desktop_is_active(server)) {
+        } else if (strcmp(mode, "off") == 0 && !woodland_action_show_desktop_is_active(server)) {
             reason = "show-desktop is not active";
         }
         respond(out, "show_desktop", false, reason);
@@ -407,16 +408,18 @@ static bool ctl_magnifier(struct woodland_server *server, const char *args,
         return false;
     }
 
+    struct woodland_action_request req = {.source = WOODLAND_ACTION_SOURCE_DEBUG};
     if (strcmp(mode, "in") == 0) {
-        woodland_magnifier_zoom(server, +1);
+        req.action = WOODLAND_ACTION_MAGNIFIER_ZOOM_IN;
     } else if (strcmp(mode, "out") == 0) {
-        woodland_magnifier_zoom(server, -1);
+        req.action = WOODLAND_ACTION_MAGNIFIER_ZOOM_OUT;
     } else if (strcmp(mode, "reset") == 0 || strcmp(mode, "off") == 0) {
-        woodland_magnifier_close(server);
+        req.action = WOODLAND_ACTION_MAGNIFIER_RESET;
     } else {
         respond(out, cmd, false, "mode must be in|out|reset|off");
         return false;
     }
+    (void)woodland_action_run(server, &req);
     woodland_trace_add("magnifier", 0, "debug-ctl %s %s", cmd, mode);
     respond(out, cmd, true, NULL);
     return true;
@@ -598,6 +601,18 @@ bool woodland_ipc_ctl_dispatch(struct woodland_server *server, const char *cmd, 
         *ok = ctl_inject_key(server, args, out);
     } else if (strcmp(cmd, "key") == 0) {
         *ok = ctl_key(server, args, out);
+    } else if (strcmp(cmd, "gpu_reset") == 0) {
+        char extra[2];
+        if (args && next_token(args, extra, sizeof(extra))) {
+            respond(out, cmd, false, "usage: gpu_reset");
+            *ok = false;
+            return true;
+        }
+        bool scheduled = server->hooks.server &&
+                         server->hooks.server->debug_renderer_lost(server);
+        respond(out, cmd, scheduled,
+                scheduled ? NULL : "renderer unavailable or recovery not scheduled");
+        *ok = scheduled;
     } else {
         *ok = ctl_view_cmd(server, cmd, args, out);
     }

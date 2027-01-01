@@ -30,6 +30,7 @@
 #include "session_lock.h"
 #include "trace.h"
 #include "view.h"
+#include "view_fade.h"
 #include "woodland.h"
 #include "workspace.h"
 
@@ -123,6 +124,13 @@ void woodland_seat_focus_surface(struct woodland_server *server, struct wlr_surf
         return;
     }
     struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    /* 诊断：点击后键盘焦点没跟过去（recorded vs keyboard 分叉）。记录
+     * enter 前后 seat 的 focused_surface 与 grab 状态，判断是被 grab 拦截
+     * 还是键盘设备为 NULL。 */
+    struct wlr_surface *before = server->seat->keyboard_state.focused_surface;
+    bool has_grab = wlr_seat_keyboard_has_grab(server->seat);
+    wlr_log(WLR_DEBUG, "[focus-diag] seat_focus_surface keyboard=%p grab=%d before=%p target=%p",
+            (void *)keyboard, has_grab ? 1 : 0, (void *)before, (void *)surface);
     if (keyboard != NULL) {
         /*
          * 过滤掉 press 已被合成器吞掉、但物理上仍按着的键（如按住 Tab 期间松开
@@ -142,7 +150,30 @@ void woodland_seat_focus_surface(struct woodland_server *server, struct wlr_surf
         }
         wlr_seat_keyboard_notify_enter(server->seat, surface, filtered,
                                        nfiltered, &keyboard->modifiers);
+    } else {
+        /*
+         * 键盘设备暂时不存在（如物理键盘被拔出 / libinput 设备重置）。wlroots
+         * 在键盘移除时故意保留 focused_surface，等键盘重建时重发 enter（见
+         * wlr_seat.c 里 wlr_seat_set_capabilities 的注释）。合成器不能因为
+         * 暂时没有键盘就把 enter 吞掉：那会让 focused_surface 永远残留在旧
+         * 窗口上，recorded 焦点与键盘焦点就此分叉。
+         *
+         * 用 wlr_seat_keyboard_enter（绕过 grab）而不是 notify_enter：键盘都
+         * 没了，xdg_popup 的键盘 grab 更不该拦截；且没有键盘就没有“当前按着
+         * 的键”可报告，传空键表与空 modifiers（session_lock.c 里
+         * focus_lock_surface 也是同样的调用形态）。
+         *
+         * surface->resource 为 NULL 时跳过：那不是真实客户端创建的 surface
+         * （仅单测的栈上 fake surface），没有 resource 可发 enter，硬推进会
+         * 在 wl_resource_get_client 里解引用 NULL。
+         */
+        if (surface->resource != NULL) {
+            wlr_seat_keyboard_enter(server->seat, surface, NULL, 0, NULL);
+        }
     }
+    struct wlr_surface *after = server->seat->keyboard_state.focused_surface;
+    wlr_log(WLR_DEBUG, "[focus-diag] seat_focus_surface after=%p (target=%p)",
+            (void *)after, (void *)surface);
 }
 
 struct woodland_view *woodland_focus_current(struct woodland_server *server)
@@ -275,19 +306,8 @@ static bool view_is_descendant_of(const struct woodland_view *view,
     return false;
 }
 
-enum woodland_view_layer woodland_view_get_layer(const struct woodland_view *view)
+static enum woodland_view_layer view_own_layer(const struct woodland_view *view)
 {
-    /*
-     * 下面所有"层级比较"（view_raise_node / 焦点回退 / 命中测试）都是裸的
-     * `>` 比较，没有专门分支处理 tag 特判层。成立的前提是这两个枚举值确实
-     * 大于 OVERLAY —— 一旦有人在 include/view.h 里调整顺序，比较语义就会
-     * 悄悄失效，所以钉死在编译期。
-     */
-    _Static_assert(WOODLAND_VIEW_LAYER_SNAP_MASK > WOODLAND_VIEW_LAYER_OVERLAY,
-                   "SNAP_MASK must outrank OVERLAY for the layer comparisons to work");
-    _Static_assert(WOODLAND_VIEW_LAYER_PRIVILEGED_OVERLAY > WOODLAND_VIEW_LAYER_SNAP_MASK,
-                   "PRIVILEGED_OVERLAY must outrank SNAP_MASK");
-
     if (!view) {
         return WOODLAND_VIEW_LAYER_NORMAL;
     }
@@ -323,6 +343,34 @@ enum woodland_view_layer woodland_view_get_layer(const struct woodland_view *vie
         return WOODLAND_VIEW_LAYER_ALWAYS_ON_TOP;
     }
     return WOODLAND_VIEW_LAYER_NORMAL;
+}
+
+enum woodland_view_layer woodland_view_get_layer(const struct woodland_view *view)
+{
+    /*
+     * 下面所有"层级比较"（view_raise_node / 焦点回退 / 命中测试）都是裸的
+     * `>` 比较，没有专门分支处理 tag 特判层。成立的前提是这两个枚举值确实
+     * 大于 OVERLAY —— 一旦有人在 include/view.h 里调整顺序，比较语义就会
+     * 悄悄失效，所以钉死在编译期。
+     */
+    _Static_assert(WOODLAND_VIEW_LAYER_SNAP_MASK > WOODLAND_VIEW_LAYER_OVERLAY,
+                   "SNAP_MASK must outrank OVERLAY for the layer comparisons to work");
+    _Static_assert(WOODLAND_VIEW_LAYER_PRIVILEGED_OVERLAY > WOODLAND_VIEW_LAYER_SNAP_MASK,
+                   "PRIVILEGED_OVERLAY must outrank SNAP_MASK");
+
+    enum woodland_view_layer layer = view_own_layer(view);
+    if (!view || layer >= WOODLAND_VIEW_LAYER_ALWAYS_ON_TOP || woodland_view_tag_is_special(view)) {
+        return layer;
+    }
+    /* 普通 transient 窗口在挂接期间继承祖先的置顶层（不改写 always_on_top，
+     * 也不继承 OVERLAY / SNAP_MASK / PRIVILEGED_OVERLAY 等特权层）。 */
+    const struct woodland_view *p = view->parent;
+    for (int i = 0; i < FOCUS_CHAIN_MAX && p && p != view; i++, p = p->parent) {
+        if (view_own_layer(p) == WOODLAND_VIEW_LAYER_ALWAYS_ON_TOP) {
+            return WOODLAND_VIEW_LAYER_ALWAYS_ON_TOP;
+        }
+    }
+    return layer;
 }
 
 /* ==================== tag 特判：场景树归属 ==================== */
@@ -368,6 +416,7 @@ void woodland_view_sync_special_state(struct woodland_view *view)
     if (!view->mapped || !view->scene_tree) {
         return;
     }
+    woodland_view_sync_suspended(view);
 
     struct wlr_scene_tree *target = tag_target_tree(view);
     bool restored = false; /* 目标树是工作区树 → 属于"撤销 tag"的分支 */
@@ -465,10 +514,32 @@ static void view_place_in_layer(struct woodland_view *view)
             break;
         }
     }
-    if (lowest_higher) {
-        wlr_scene_node_place_below(woodland_view_root_node(view), woodland_view_root_node(lowest_higher));
+    struct wlr_scene_node *root = woodland_view_root_node(view);
+    struct wlr_scene_tree *parent = root->parent;
+    struct wlr_scene_node *ceiling = lowest_higher ? woodland_view_root_node(lowest_higher) : NULL;
+    struct wlr_scene_node *fade_ceiling =
+        woodland_fade_ceiling_for(view->server, parent, root, target_layer);
+    if (fade_ceiling != NULL) {
+        if (!ceiling) {
+            ceiling = fade_ceiling;
+        } else if (parent) {
+            struct wlr_scene_node *n;
+            wl_list_for_each(n, &parent->children, link)
+            {
+                if (n == fade_ceiling) {
+                    ceiling = fade_ceiling;
+                    break;
+                }
+                if (n == ceiling) {
+                    break;
+                }
+            }
+        }
+    }
+    if (ceiling) {
+        wlr_scene_node_place_below(root, ceiling);
     } else {
-        wlr_scene_node_raise_to_top(woodland_view_root_node(view));
+        wlr_scene_node_raise_to_top(root);
     }
 }
 
@@ -509,47 +580,84 @@ static void view_raise_node(struct woodland_view *view)
     }
 }
 
+static struct woodland_view *view_mapped_parent(const struct woodland_view *view)
+{
+    if (!view) {
+        return NULL;
+    }
+    struct woodland_view *p = view->parent;
+    for (int i = 0; i < FOCUS_CHAIN_MAX && p && p != view; i++, p = p->parent) {
+        if (p->mapped) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static void view_raise_subtree(struct woodland_view *node,
+                               const struct woodland_view *root,
+                               const struct woodland_view *focus_target,
+                               int depth)
+{
+    if (!node || depth > FOCUS_CHAIN_MAX) {
+        return;
+    }
+    if (node->mapped &&
+        (node == root || node == focus_target || !woodland_view_is_minimized(node))) {
+        view_raise_node(node);
+    }
+    if (depth == FOCUS_CHAIN_MAX) {
+        return;
+    }
+
+    /* 先快照直接 mapped 子节点，避免边逆序遍历 views 链表边修改链表。
+     * 包含 focus_target 的分支放到最后抬升，既保持"父在子下"又让目标分支压过兄弟分支。 */
+    struct wl_array others;
+    wl_array_init(&others);
+    struct woodland_view *active_branch = NULL;
+    struct woodland_view *it;
+    wl_list_for_each_reverse(it, &node->server->views, link) {
+        if (it == node || !it->mapped || view_mapped_parent(it) != node) {
+            continue;
+        }
+        if (focus_target && (it == focus_target || view_is_descendant_of(focus_target, it))) {
+            active_branch = it;
+            continue;
+        }
+        struct woodland_view **entry = wl_array_add(&others, sizeof(*entry));
+        if (entry) {
+            *entry = it;
+        }
+    }
+
+    struct woodland_view **child;
+    wl_array_for_each(child, &others) {
+        view_raise_subtree(*child, root, focus_target, depth + 1);
+    }
+    wl_array_release(&others);
+
+    if (active_branch) {
+        view_raise_subtree(active_branch, root, focus_target, depth + 1);
+    }
+}
+
 static void view_raise(struct woodland_view *view)
 {
     if (!view || !view->server || !view->server->views.next) {
         return;
     }
 
-    /* 寻找 transient/parent 祖先链的 root 窗口 */
+    /* 寻找 transient/parent 祖先链上最顶层的 mapped root 窗口 */
     struct woodland_view *root = view;
-    for (int i = 0; i < FOCUS_CHAIN_MAX && root->parent; i++) {
-        root = root->parent;
-    }
-
-    if (root->mapped) {
-        view_raise_node(root);
-    }
-
-    /* 将 root 的全部关联子窗口一并提升（保持在父窗口之上）。
-     * 先快照收集到数组，避免边逆序遍历 views 链表边头部插入导致死循环。 */
-    struct wl_array children;
-    wl_array_init(&children);
-    struct woodland_view *it;
-    wl_list_for_each_reverse(it, &view->server->views, link) {
-        if (it != root && it != view && view_is_descendant_of(it, root) && it->mapped &&
-            !woodland_view_is_minimized(it)) {
-            struct woodland_view **entry = wl_array_add(&children, sizeof(*entry));
-            if (entry) {
-                *entry = it;
-            }
+    for (int i = 0; i < FOCUS_CHAIN_MAX; i++) {
+        struct woodland_view *p = view_mapped_parent(root);
+        if (!p || p == view) {
+            break;
         }
+        root = p;
     }
 
-    struct woodland_view **child;
-    wl_array_for_each(child, &children) {
-        view_raise_node(*child);
-    }
-    wl_array_release(&children);
-
-    /* 若当前聚焦的目标窗口不是 root，将其提升至最顶层（保持在所有兄弟子窗口之上） */
-    if (root != view) {
-        view_raise_node(view);
-    }
+    view_raise_subtree(root, root, view, 0);
     woodland_layer_update_top_layer_visibility(view->server);
 
     if (view->server && view->server->hooks.xwayland &&
@@ -657,6 +765,9 @@ void woodland_focus_view(struct woodland_view *view, bool raise)
         if (wants == WOODLAND_VIEW_WANTS_FOCUS_LIKELY &&
             view->type == WOODLAND_VIEW_XWAYLAND && view->xwayland_surface) {
             wlr_xwayland_surface_offer_focus(view->xwayland_surface);
+            if (server->hooks.xwayland && server->hooks.xwayland->flush) {
+                server->hooks.xwayland->flush(server);
+            }
         }
 #endif
     } else {
@@ -862,6 +973,16 @@ static void focus_fallback_impl(struct woodland_server *server,
             if (keyboard != NULL) {
                 wlr_seat_keyboard_notify_enter(server->seat, lsurface, keyboard->keycodes,
                                                keyboard->num_keycodes, &keyboard->modifiers);
+            } else {
+                /*
+                 * 无键盘时也必须推进 seat 的 focused_surface（复用
+                 * woodland_seat_focus_surface 的 wlr_seat_keyboard_enter 路径，
+                 * 绕过 grab 且不要求有真实键盘）。否则 layer popup 关闭后走
+                 * 到这里会静默跳过，popup surface 一销毁 wlroots 就把 seat
+                 * 焦点清空，等键盘重新接上时无人重选 surface，这个还 mapped
+                 * 的 layer 就拿不回输入了。
+                 */
+                woodland_seat_focus_surface(server, lsurface);
             }
             return;
         }
